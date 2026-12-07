@@ -17,6 +17,9 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,7 +114,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          Get-ChildItem -Path release -File | ForEach-Object {
+          Get-ChildItem -Path release -File -Exclude "SHA256SUMS.txt" | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           } | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8

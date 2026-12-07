@@ -146,6 +146,8 @@ def main() -> int:
     small_bmp = _create_wizard_small(master_512)
     small_bmp.save(assets_dir / "wizard_small.bmp", format="BMP")
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(f"已產生圖示與安裝精靈素材至：{assets_dir}")
     return 0
 
