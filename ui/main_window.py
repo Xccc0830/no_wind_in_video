@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -43,7 +44,6 @@ from domain.models import (
 from engine.backends import detect_backend_status
 from engine.pipeline import CommercialAudioPipeline, ProcessingCancelledError
 from i18n.translator import detect_system_language, get_language, set_language, tr
-from services.audio_player import SeamlessABPlayer, TrackMode
 from services.ffmpeg_service import (
     FFmpegCancelledError,
     check_disk_space,
@@ -65,9 +65,9 @@ from services.watch_folder import VIDEO_EXTENSIONS, WatchFolderService
 from ui.about_dialog import AboutDialog, UpdateDialog
 from ui.license_dialog import LicenseDialog
 from ui.onboarding_dialog import OnboardingDialog
-from ui.scope_widget import StudioAudioScopeWidget
 from ui.theme import DARK_WORKSTATION_QSS
 from ui.tuner_panel import ProTunerPanel
+from ui.video_monitor import VideoMonitorWidget
 
 
 def _format_seconds(sec: float) -> str:
@@ -392,6 +392,7 @@ class _JobCardWidget(QFrame):
     cancel_clicked = Signal(str)
     rerun_clicked = Signal(str)
     listen_clicked = Signal(str)
+    watch_full_clicked = Signal(str)
     open_clicked = Signal(str)
     remove_clicked = Signal(str)
 
@@ -416,6 +417,11 @@ class _JobCardWidget(QFrame):
         self._status_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: 600;")
         top.addWidget(self._status_lbl)
         top.addStretch(1)
+
+        self._btn_watch_full = QPushButton()
+        self._btn_watch_full.setObjectName("PrimaryBtn")
+        self._btn_watch_full.clicked.connect(lambda: self.watch_full_clicked.emit(self._job_id))
+        top.addWidget(self._btn_watch_full)
 
         self._btn_listen = QPushButton()
         self._btn_listen.clicked.connect(lambda: self.listen_clicked.emit(self._job_id))
@@ -457,6 +463,7 @@ class _JobCardWidget(QFrame):
             self._free_capped = free_capped
         self._progress_bar.setValue(int(round(record.progress)))
 
+        self._btn_watch_full.setText(tr("app.job.btn_watch_full"))
         self._btn_listen.setText(tr("app.job.btn_listen"))
         self._btn_rerun.setText(tr("app.job.btn_rerun"))
         self._btn_open.setText(tr("app.job.btn_open"))
@@ -476,6 +483,12 @@ class _JobCardWidget(QFrame):
 
         is_running = record.status == "running"
         is_done = record.status in ("completed", "cancelled", "failed")
+        has_output_video = (
+            record.status == "completed"
+            and record.output_path is not None
+            and record.output_path.suffix.lower() != ".wav"
+        )
+        self._btn_watch_full.setVisible(has_output_video)
         self._btn_cancel.setVisible(record.status in ("queued", "running"))
         self._btn_rerun.setVisible(is_done)
         self._btn_open.setVisible(record.status == "completed" and record.output_path is not None)
@@ -532,13 +545,8 @@ class MainWindow(QMainWindow):
         self._latest_release: ReleaseInfo | None = None
         self._preview_cache_dir = Path(tempfile.gettempdir()) / "windcut_preview_cache"
 
-        self._player = SeamlessABPlayer()
         self._watch_service = WatchFolderService(self)
         self._watch_service.file_ready.connect(self._on_watch_file_ready)
-
-        self._playhead_timer = QTimer(self)
-        self._playhead_timer.setInterval(40)
-        self._playhead_timer.timeout.connect(self._sync_playhead)
 
         self._build_ui()
         self.setStyleSheet(DARK_WORKSTATION_QSS)
@@ -592,7 +600,7 @@ class MainWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(0)
-        brand_title = QLabel("WindCut Studio v2.1")
+        brand_title = QLabel("WindCut Studio v2.2")
         brand_title.setObjectName("BrandTitle")
         self._brand_sub = QLabel()
         self._brand_sub.setObjectName("BrandSub")
@@ -706,11 +714,19 @@ class MainWindow(QMainWindow):
         self._tuner_panel.preview_requested.connect(self._on_preview_requested)
         main_layout.addWidget(self._tuner_panel)
 
-        # ── 中央拖曳區與排程卡片清單 ──
+        # ── 中央左右分割工作台：左側拖曳與排程清單 ｜ 右側嵌入式影音與示波器 ──
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+
+        left_pane = QWidget()
+        left_vbox = QVBoxLayout(left_pane)
+        left_vbox.setContentsMargins(0, 0, 4, 0)
+        left_vbox.setSpacing(8)
+
         self._drop_zone = _DropZoneWidget()
         self._drop_zone.files_dropped.connect(self._add_files)
         self._drop_zone.browse_clicked.connect(self._browse_files)
-        main_layout.addWidget(self._drop_zone)
+        left_vbox.addWidget(self._drop_zone)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -720,62 +736,23 @@ class MainWindow(QMainWindow):
         self._cards_layout.setSpacing(8)
         self._cards_layout.addStretch(1)
         scroll.setWidget(self._cards_container)
-        main_layout.addWidget(scroll, stretch=1)
+        left_vbox.addWidget(scroll, stretch=1)
 
-        # ── 底部監聽工作台 ──
-        monitor_dock = QFrame()
-        monitor_dock.setObjectName("MonitorDock")
-        mon_vbox = QVBoxLayout(monitor_dock)
-        mon_vbox.setContentsMargins(14, 10, 14, 10)
-        mon_vbox.setSpacing(8)
-
-        self._scope = StudioAudioScopeWidget()
-        self._scope.seek_requested.connect(self._on_scope_seek)
-        mon_vbox.addWidget(self._scope)
-
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(10)
-
-        self._btn_play = QPushButton()
-        self._btn_play.setObjectName("PrimaryBtn")
-        self._btn_play.setMinimumWidth(96)
-        self._btn_play.clicked.connect(self._toggle_play)
-        ctrl_row.addWidget(self._btn_play)
-
-        self._time_lbl = QLabel("00:00.0 / 00:00.0")
-        self._time_lbl.setStyleSheet("color: #CBD5E1; font-family: Consolas, monospace; font-size: 12px;")
-        ctrl_row.addWidget(self._time_lbl)
-
-        ctrl_row.addStretch(1)
-
-        self._btn_track_a = QPushButton()
-        self._btn_track_a.setObjectName("ABBtn")
-        self._btn_track_a.setCheckable(True)
-        self._btn_track_a.clicked.connect(lambda: self._set_ab_track("raw"))
-        ctrl_row.addWidget(self._btn_track_a)
-
-        self._btn_track_b = QPushButton()
-        self._btn_track_b.setObjectName("ABBtn")
-        self._btn_track_b.setCheckable(True)
-        self._btn_track_b.setChecked(True)
-        self._btn_track_b.clicked.connect(lambda: self._set_ab_track("enhanced"))
-        ctrl_row.addWidget(self._btn_track_b)
-
-        self._shortcut_hint = QLabel()
-        self._shortcut_hint.setStyleSheet("color: #64748B; font-size: 12px;")
-        ctrl_row.addWidget(self._shortcut_hint)
-
-        mon_vbox.addLayout(ctrl_row)
-        main_layout.addWidget(monitor_dock)
+        self._monitor = VideoMonitorWidget()
+        splitter.addWidget(left_pane)
+        splitter.addWidget(self._monitor)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 6)
+        main_layout.addWidget(splitter, stretch=1)
 
     def _setup_shortcuts(self) -> None:
         sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         sc_space.setContext(Qt.ShortcutContext.WindowShortcut)
-        sc_space.activated.connect(self._toggle_play)
+        sc_space.activated.connect(self._monitor.toggle_play)
 
         sc_tab = QShortcut(QKeySequence(Qt.Key.Key_Tab), self)
         sc_tab.setContext(Qt.ShortcutContext.WindowShortcut)
-        sc_tab.activated.connect(self._toggle_ab_track)
+        sc_tab.activated.connect(self._monitor.toggle_ab_track)
 
     def retranslate_ui(self) -> None:
         """套用目前語系至主視窗所有介面元件與子面板。"""
@@ -833,14 +810,9 @@ class MainWindow(QMainWindow):
         self._btn_license_badge.style().unpolish(self._btn_license_badge)
         self._btn_license_badge.style().polish(self._btn_license_badge)
 
-        self._btn_play.setText(tr("app.monitor.pause") if self._player.is_playing else tr("app.monitor.play"))
-        self._btn_track_a.setText(tr("app.monitor.track_a"))
-        self._btn_track_b.setText(tr("app.monitor.track_b"))
-        self._shortcut_hint.setText(tr("app.monitor.shortcut_hint"))
-
         self._update_slot_badge()
         self._drop_zone.retranslate_ui()
-        self._scope.retranslate_ui()
+        self._monitor.retranslate_ui()
         self._tuner_panel.retranslate_ui()
         for jid, card in self._cards.items():
             if jid in self._jobs:
@@ -1090,6 +1062,7 @@ class MainWindow(QMainWindow):
             card.cancel_clicked.connect(self._cancel_job)
             card.rerun_clicked.connect(self._rerun_job)
             card.listen_clicked.connect(self._listen_job)
+            card.watch_full_clicked.connect(self._watch_full_job)
             card.open_clicked.connect(self._open_job_location)
             card.remove_clicked.connect(self._remove_job)
             self._cards[job_id] = card
@@ -1186,6 +1159,8 @@ class MainWindow(QMainWindow):
             record.elapsed_sec = elapsed_sec
             if job_id in self._cards:
                 self._cards[job_id].refresh(record, free_capped=was_capped)
+            if not self._monitor.has_media() and output_path.suffix.lower() != ".wav" and output_path.is_file():
+                self._monitor.load_full_video(output_path, auto_play=False)
         self._update_slot_badge()
         self._schedule_next_jobs()
 
@@ -1272,6 +1247,12 @@ class MainWindow(QMainWindow):
     def _listen_job(self, job_id: str) -> None:
         self._on_preview_requested(job_id, 0.0)
 
+    def _watch_full_job(self, job_id: str) -> None:
+        record = self._jobs.get(job_id)
+        if record is None or record.output_path is None or not record.output_path.is_file():
+            return
+        self._monitor.load_full_video(record.output_path, auto_play=True)
+
     def _on_preview_requested(self, job_id: str, start_sec: float) -> None:
         record = self._jobs.get(job_id)
         if record is None or self._preview_thread is not None:
@@ -1307,16 +1288,15 @@ class MainWindow(QMainWindow):
             False,
             tr("tuner.preview_ready", summary=_format_localized_report(result.report)),
         )
-        self._player.load_pair(result.raw_wav_path, result.enhanced_wav_path)
-        self._scope.load_audio_pair(
-            result.raw_wav_path,
-            result.enhanced_wav_path,
-            label=f"{name} ({result.start_sec:.1f}s ~ {result.start_sec + result.duration_sec:.1f}s)",
-        )
-        self._set_ab_track("enhanced")
-        self._player.play()
-        self._btn_play.setText(tr("app.monitor.pause"))
-        self._playhead_timer.start()
+        if record is not None:
+            self._monitor.load_ab_preview(
+                video_path=record.input_path,
+                raw_wav_path=result.raw_wav_path,
+                enhanced_wav_path=result.enhanced_wav_path,
+                start_sec=result.start_sec,
+                label=f"{name} ({result.start_sec:.1f}s ~ {result.start_sec + result.duration_sec:.1f}s)",
+                auto_play=True,
+            )
 
     def _on_preview_failed(self, err: str) -> None:
         self._preview_thread = None
@@ -1327,45 +1307,9 @@ class MainWindow(QMainWindow):
             tr("app.preview.failed_msg", error=err),
         )
 
-    def _toggle_play(self) -> None:
-        if not self._player.has_media:
-            return
-        playing = self._player.toggle_play()
-        self._btn_play.setText(tr("app.monitor.pause") if playing else tr("app.monitor.play"))
-        if playing:
-            self._playhead_timer.start()
-        else:
-            self._playhead_timer.stop()
-
-    def _set_ab_track(self, track: TrackMode) -> None:
-        self._player.set_track(track)
-        self._scope.set_active_track(track)
-        self._btn_track_a.setChecked(track == "raw")
-        self._btn_track_b.setChecked(track == "enhanced")
-
-    def _toggle_ab_track(self) -> None:
-        new_track = self._player.toggle_track()
-        self._scope.set_active_track(new_track)
-        self._btn_track_a.setChecked(new_track == "raw")
-        self._btn_track_b.setChecked(new_track == "enhanced")
-
-    def _on_scope_seek(self, target_sec: float) -> None:
-        self._player.seek(target_sec)
-        self._sync_playhead()
-
-    def _sync_playhead(self) -> None:
-        pos = self._player.position_sec
-        dur = self._player.duration_sec
-        self._scope.update_position(pos)
-        self._time_lbl.setText(f"{_format_seconds(pos)} / {_format_seconds(dur)}")
-        if not self._player.is_playing and self._playhead_timer.isActive():
-            self._btn_play.setText(tr("app.monitor.play"))
-            self._playhead_timer.stop()
-
     def closeEvent(self, event: QCloseEvent) -> None:
-        self._playhead_timer.stop()
         self._watch_service.stop()
-        self._player.stop()
+        self._monitor.stop()
         self._cancel_all_jobs()
         for thread, _, _ in list(self._active_threads.values()):
             thread.quit()

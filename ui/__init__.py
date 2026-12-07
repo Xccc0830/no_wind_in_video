@@ -7,6 +7,7 @@ from ui.onboarding_dialog import OnboardingDialog
 from ui.scope_widget import StudioAudioScopeWidget
 from ui.theme import DARK_WORKSTATION_QSS
 from ui.tuner_panel import ProTunerPanel
+from ui.video_monitor import VideoMonitorWidget
 
 __all__ = [
     "DARK_WORKSTATION_QSS",
@@ -17,4 +18,5 @@ __all__ = [
     "ProTunerPanel",
     "StudioAudioScopeWidget",
     "UpdateDialog",
+    "VideoMonitorWidget",
 ]
