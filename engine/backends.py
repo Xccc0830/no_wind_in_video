@@ -5,10 +5,11 @@ import sys
 from pathlib import Path
 from typing import Protocol
 
-import noisereduce as nr
 import numpy as np
 from numpy.typing import NDArray
 from scipy import signal
+
+from engine.dsp_pro import adaptive_wiener_wind_denoise
 
 Float32Array = NDArray[np.float32]
 
@@ -48,7 +49,7 @@ class WindBackend(Protocol):
 
 
 class SpectralWindBackend:
-    """Pro DSP 頻譜降風噪後端（4 階零相位高通 + Non-Stationary NoiseReduce）。"""
+    """Pro DSP 旗艦頻譜降風噪後端（MCRA 噪聲追蹤 + 雙麥互譜陣風抑制 + MMSE-LSA）。"""
 
     @property
     def name(self) -> str:
@@ -65,78 +66,12 @@ class SpectralWindBackend:
         highpass_hz: float,
         prop_decrease: float,
     ) -> Float32Array:
-        if audio.size == 0:
-            return audio.astype(np.float32, copy=True)
-
-        work = audio.astype(np.float32, copy=True)
-        was_1d = work.ndim == 1
-        if was_1d:
-            work = work[:, np.newaxis]
-
-        n_samples, n_channels = work.shape
-        safe_hp = min(max(15.0, float(highpass_hz)), sr * 0.4)
-
-        # 1. 4 階零相位高通濾波器
-        if n_samples > 32:
-            sos = signal.butter(4, safe_hp, btype="highpass", fs=sr, output="sos")
-            for ch in range(n_channels):
-                work[:, ch] = signal.sosfiltfilt(sos, work[:, ch]).astype(np.float32)
-
-        # 2. Non-stationary noisereduce（僅針對風噪集中之低中頻處理，保留 2.2kHz 以上原音高頻清晰度）
-        safe_prop = min(0.82, max(0.05, float(prop_decrease)))
-        if n_samples >= 2048 and float(np.max(np.abs(work))) > 1e-6:
-            n_fft = 2048
-            hop = 512
-            win = np.hanning(n_fft).astype(np.float32)
-            for ch in range(n_channels):
-                ch_sig = work[:, ch]
-                if float(np.max(np.abs(ch_sig))) <= 1e-6:
-                    continue
-                reduced = nr.reduce_noise(
-                    y=ch_sig,
-                    sr=sr,
-                    stationary=False,
-                    prop_decrease=safe_prop,
-                    n_fft=n_fft,
-                    win_length=n_fft,
-                    hop_length=hop,
-                    time_constant_s=0.65,
-                    freq_mask_smooth_hz=120.0,
-                    time_mask_smooth_ms=25.0,
-                    n_jobs=1,
-                )
-                cleaned = np.nan_to_num(reduced, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-                if cleaned.shape[0] > n_samples:
-                    cleaned = cleaned[:n_samples]
-                elif cleaned.shape[0] < n_samples:
-                    cleaned = np.pad(cleaned, (0, n_samples - cleaned.shape[0]), mode="constant")
-
-                # 頻域平滑混合：800Hz 以下套用完整降風噪，800~2200Hz 平滑過渡，2200Hz 以上 100% 保留原始清脆高頻
-                freqs, _, z_orig = signal.stft(
-                    ch_sig, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
-                )
-                _, _, z_clean = signal.stft(
-                    cleaned, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
-                )
-                wet_w = np.ones_like(freqs, dtype=np.float32)
-                trans = (freqs > 800.0) & (freqs <= 2200.0)
-                if np.any(trans):
-                    t_norm = (freqs[trans] - 800.0) / 1400.0
-                    wet_w[trans] = (0.5 * (1.0 + np.cos(np.pi * t_norm))).astype(np.float32)
-                wet_w[freqs > 2200.0] = 0.0
-
-                w_col = wet_w[:, np.newaxis]
-                z_merged = w_col * z_clean + (1.0 - w_col) * z_orig
-                _, rec = signal.istft(
-                    z_merged, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
-                )
-                rec32 = np.nan_to_num(rec, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-                if rec32.shape[0] >= n_samples:
-                    work[:, ch] = rec32[:n_samples]
-                else:
-                    work[: rec32.shape[0], ch] = rec32
-
-        return work[:, 0] if was_1d else work
+        return adaptive_wiener_wind_denoise(
+            audio=audio,
+            sr=sr,
+            highpass_hz=highpass_hz,
+            suppression_strength=prop_decrease,
+        )
 
 
 class OnnxUNetBackend:

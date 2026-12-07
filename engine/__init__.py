@@ -9,6 +9,7 @@ from engine.backends import (
 )
 from engine.dsp_pro import (
     StreamingTruePeakLufsMeter,
+    adaptive_wiener_wind_denoise,
     compute_log_spectrogram_grid,
     declip_audio_with_stats,
     fuse_asymmetric_wind_stereo,
@@ -26,6 +27,7 @@ __all__ = [
     "SpectralWindBackend",
     "StreamingTruePeakLufsMeter",
     "WindBackend",
+    "adaptive_wiener_wind_denoise",
     "compute_log_spectrogram_grid",
     "create_wind_backend",
     "declip_audio_with_stats",
