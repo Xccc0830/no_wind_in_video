@@ -256,7 +256,7 @@ class AppSettings:
     """使用者偏好設定，將持久化於 %APPDATA%/WindCutStudio/settings.json。"""
 
     preset: PresetKey = "standard"
-    auto_start_on_drop: bool = False
+    auto_start_on_drop: bool = True
     normalize_lufs: bool = True
     keep_original_track: bool = False
     export_mode: ExportMode = "video_mp4"
@@ -327,7 +327,7 @@ class AppSettings:
 
         return cls(
             preset=preset,
-            auto_start_on_drop=bool(data.get("auto_start_on_drop", False)),
+            auto_start_on_drop=bool(data.get("auto_start_on_drop", True)),
             normalize_lufs=bool(data.get("normalize_lufs", True)),
             keep_original_track=bool(data.get("keep_original_track", False)),
             export_mode=export_mode,

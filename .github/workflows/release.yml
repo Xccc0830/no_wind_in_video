@@ -60,6 +60,20 @@ jobs:
         run: |
           python scripts/generate_assets.py
 
+      - name: Bundle LGPL shared FFmpeg (commercially compliant)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $zipPath = "$env:TEMP\ffmpeg-lgpl-shared.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile $zipPath
+          $extractDir = "$env:TEMP\ffmpeg_lgpl_extract"
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $binSrc = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $srcDir = $binSrc.DirectoryName
+          Copy-Item "$srcDir\ffmpeg.exe" -Destination "bin\" -Force
+          Copy-Item "$srcDir\ffprobe.exe" -Destination "bin\" -Force
+          Copy-Item "$srcDir\*.dll" -Destination "bin\" -Force
+
       - name: Build with PyInstaller (--onedir, zero GPL dependencies)
         shell: pwsh
         run: |

@@ -1,6 +1,6 @@
 {
   "app.window_title": "WindCut Studio v2.0 — 運動相機降風噪與車輛聲浪強化工作站",
-  "app.brand_sub": "GoPro Hero 8 / 運動相機旗艦級七階段降風噪與聲浪重塑",
+  "app.brand_sub": "GoPro Hero 8 降風噪與聲浪重塑",
   "app.engine.dsp": "Pro DSP 七階段聲學引擎",
   "app.engine.ai_dml": "AI Wind-UNet (DirectML)",
   "app.engine.ai_cuda": "AI Wind-UNet (CUDA)",

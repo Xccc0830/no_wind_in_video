@@ -47,6 +47,8 @@ from services.audio_player import SeamlessABPlayer, TrackMode
 from services.ffmpeg_service import (
     FFmpegCancelledError,
     check_disk_space,
+    check_ffmpeg_status,
+    download_lgpl_ffmpeg,
     extract_audio_to_wav,
     find_gopro_raw_sidecar,
     mux_video_with_audio,
@@ -146,6 +148,12 @@ class _JobWorker(QObject):
         output_path: Path | None = None
         tmp_dir = Path(tempfile.mkdtemp(prefix="windcut_job_"))
         try:
+            ff_ok, _, _ = check_ffmpeg_status()
+            if not ff_ok:
+                self.progress_changed.emit(self._job_id, 1.0, "首次自動下載 LGPL 媒體引擎 (FFmpeg)...")
+                dl_dir = download_lgpl_ffmpeg()
+                set_custom_ffmpeg_dir(str(dl_dir))
+
             self.progress_changed.emit(self._job_id, 2.0, "解析媒體結構與偵測 GoPro RAW 音軌")
             probe = probe_video_info(self._input_path)
             raw_sidecar = find_gopro_raw_sidecar(self._input_path)
@@ -546,8 +554,8 @@ class MainWindow(QMainWindow):
             self.enqueue_external_files(initial_files)
 
     def maybe_show_onboarding(self) -> None:
-        """若使用者尚未同意目前版本之 EULA，顯示兩步驟首次啟動精靈。"""
-        if self._settings.eula_accepted_version == APP_VERSION:
+        """若使用者尚未同意任何版本之 EULA，顯示兩步驟首次啟動精靈。"""
+        if self._settings.eula_accepted_version:
             return
         dlg = OnboardingDialog(custom_ffmpeg_dir=self._settings.custom_ffmpeg_dir, parent=self)
         if dlg.exec():

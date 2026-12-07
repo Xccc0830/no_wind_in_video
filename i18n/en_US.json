@@ -1,6 +1,6 @@
 {
   "app.window_title": "WindCut Studio v2.0 — Action Cam Wind Removal & Exhaust Mastering Workstation",
-  "app.brand_sub": "Flagship 7-Stage Wind Suppression & Engine Harmonics Engine for GoPro Hero 8",
+  "app.brand_sub": "GoPro Hero 8 Wind Removal & Exhaust Engine",
   "app.engine.dsp": "Pro DSP 7-Stage Acoustic Engine",
   "app.engine.ai_dml": "AI Wind-UNet (DirectML)",
   "app.engine.ai_cuda": "AI Wind-UNet (CUDA)",
