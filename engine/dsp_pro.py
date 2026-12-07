@@ -149,14 +149,32 @@ def fuse_asymmetric_wind_stereo(
     z_out_l = z_left.copy()
     z_out_r = z_right.copy()
 
-    # 500Hz 以下：向背風側複數頻譜平滑融合（迎風側最多取 85% 背風側複數頻譜）
+    # 500Hz 以下：向背風側平滑限幅與融合幅度，完全保留各自相位以杜絕梳狀濾波失真
     low_idx = np.flatnonzero(low_band)
     if low_idx.size > 0:
-        alpha_l = (0.85 * smooth_strength * left_windy.astype(np.float64))[np.newaxis, :]
-        alpha_r = (0.85 * smooth_strength * right_windy.astype(np.float64))[np.newaxis, :]
+        mag_l_low = np.abs(z_left[low_idx, :])
+        mag_r_low = np.abs(z_right[low_idx, :])
+        phase_l_low = z_left[low_idx, :] / np.maximum(mag_l_low, eps)
+        phase_r_low = z_right[low_idx, :] / np.maximum(mag_r_low, eps)
 
-        z_out_l[low_idx, :] = (1.0 - alpha_l) * z_left[low_idx, :] + alpha_l * z_right[low_idx, :]
-        z_out_r[low_idx, :] = (1.0 - alpha_r) * z_right[low_idx, :] + alpha_r * z_left[low_idx, :]
+        alpha_l = (0.88 * smooth_strength * left_windy.astype(np.float64))[np.newaxis, :]
+        alpha_r = (0.88 * smooth_strength * right_windy.astype(np.float64))[np.newaxis, :]
+
+        new_mag_l_low = (1.0 - alpha_l) * mag_l_low + alpha_l * np.minimum(mag_l_low, mag_r_low * 1.05)
+        new_mag_r_low = (1.0 - alpha_r) * mag_r_low + alpha_r * np.minimum(mag_r_low, mag_l_low * 1.05)
+
+        z_out_l[low_idx, :] = new_mag_l_low * phase_l_low
+        z_out_r[low_idx, :] = new_mag_r_low * phase_r_low
+
+    # 220Hz 以下：輕柔 Mid-Side 側向非相干風噪衰減（真實風壓多位於 L-R 差值聲道）
+    ms_idx = np.flatnonzero(freqs <= 220.0)
+    if ms_idx.size > 0:
+        mid = 0.5 * (z_out_l[ms_idx, :] + z_out_r[ms_idx, :])
+        side = 0.5 * (z_out_l[ms_idx, :] - z_out_r[ms_idx, :])
+        side_att = (1.0 - 0.65 * smooth_strength)[np.newaxis, :]
+        side_clean = side * side_att
+        z_out_l[ms_idx, :] = mid + side_clean
+        z_out_r[ms_idx, :] = mid - side_clean
 
     # 500~1600Hz：僅以背風側幅度限幅，完全保留原聲道相位杜絕梳狀濾波
     mid_idx = np.flatnonzero(mid_band)
@@ -221,11 +239,11 @@ def suppress_uncorrelated_stereo_wind(
     )
 
     eps = 1e-12
-    # 沿時間軸做 5-frame 短時平均以估計 MSC
-    s_ll = ndimage.uniform_filter1d(np.abs(z_l) ** 2, size=5, axis=1, mode="nearest")
-    s_rr = ndimage.uniform_filter1d(np.abs(z_r) ** 2, size=5, axis=1, mode="nearest")
-    s_lr = ndimage.uniform_filter1d(np.real(z_l * np.conj(z_r)), size=5, axis=1, mode="nearest") + 1j * ndimage.uniform_filter1d(
-        np.imag(z_l * np.conj(z_r)), size=5, axis=1, mode="nearest"
+    # 沿時間軸做 7-frame 短時平均以穩定估計 MSC，杜絕水波顫音
+    s_ll = ndimage.uniform_filter1d(np.abs(z_l) ** 2, size=7, axis=1, mode="nearest")
+    s_rr = ndimage.uniform_filter1d(np.abs(z_r) ** 2, size=7, axis=1, mode="nearest")
+    s_lr = ndimage.uniform_filter1d(np.real(z_l * np.conj(z_r)), size=7, axis=1, mode="nearest") + 1j * ndimage.uniform_filter1d(
+        np.imag(z_l * np.conj(z_r)), size=7, axis=1, mode="nearest"
     )
 
     msc = np.clip((np.abs(s_lr) ** 2) / (s_ll * s_rr + eps), 0.0, 1.0)
@@ -244,8 +262,8 @@ def suppress_uncorrelated_stereo_wind(
 
     fw = freq_weight[:, np.newaxis]
     final_gain = (1.0 - fw) * 1.0 + fw * raw_gain
-    # 輕微時域平滑防止音樂噪聲
-    final_gain = ndimage.uniform_filter1d(final_gain, size=3, axis=1, mode="nearest").astype(np.float32)
+    # 雙軸平滑防止低頻音樂噪聲
+    final_gain = ndimage.uniform_filter(final_gain, size=(3, 5), mode="nearest").astype(np.float32)
 
     _, out_l = signal.istft(
         z_l * final_gain, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
@@ -554,6 +572,87 @@ def compute_log_spectrogram_grid(
     return np.clip(grid_out, -90.0, 0.0)
 
 
+def dynamic_wind_highpass(
+    audio: Float32Array,
+    sr: int,
+    base_hp_hz: float = 70.0,
+    gust_hp_hz: float = 195.0,
+    strength: float = 0.72,
+) -> Float32Array:
+    """時域零相位動態追蹤風壓高通濾波器（無 STFT 振鈴與水波音）。
+
+    平時維持溫暖的 base_hp_hz；當偵測到 15~120Hz 風壓突波明顯高於 220~2400Hz 主體訊號時，
+    於時域平滑交叉淡變至陡峭的 gust_hp_hz，徹底消除低頻轟隆風聲。
+    """
+    if audio.size == 0:
+        return audio.astype(np.float32, copy=True)
+
+    work, was_1d = _ensure_2d(audio.astype(np.float32, copy=True))
+    n_samples, n_channels = work.shape
+    if n_samples < 64:
+        return work[:, 0] if was_1d else work
+
+    safe_base = min(max(20.0, float(base_hp_hz)), sr * 0.4)
+    safe_gust = min(max(safe_base + 20.0, float(gust_hp_hz)), sr * 0.42)
+
+    sos_base = signal.butter(4, safe_base, btype="highpass", fs=sr, output="sos")
+    base_sig = np.empty_like(work, dtype=np.float32)
+    for ch in range(n_channels):
+        base_sig[:, ch] = signal.sosfiltfilt(sos_base, work[:, ch]).astype(np.float32)
+
+    if strength <= 0.05 or n_samples < int(sr * 0.1):
+        return base_sig[:, 0] if was_1d else base_sig
+
+    sos_gust = signal.butter(4, safe_gust, btype="highpass", fs=sr, output="sos")
+    gust_sig = np.empty_like(work, dtype=np.float32)
+    for ch in range(n_channels):
+        gust_sig[:, ch] = signal.sosfiltfilt(sos_gust, base_sig[:, ch]).astype(np.float32)
+
+    # 偵測 15~125Hz 風壓與 220~2400Hz 主體能量包絡（20ms 視窗）
+    mono = np.mean(work, axis=1).astype(np.float64)
+    sos_wind = signal.butter(2, [15.0, min(125.0, sr * 0.4)], btype="bandpass", fs=sr, output="sos")
+    sos_body = signal.butter(2, [220.0, min(2400.0, sr * 0.4)], btype="bandpass", fs=sr, output="sos")
+    e_wind_sq = signal.sosfiltfilt(sos_wind, mono) ** 2
+    e_body_sq = signal.sosfiltfilt(sos_body, mono) ** 2
+
+    hop = max(64, int(round(0.020 * sr)))
+    n_frames = max(1, math.ceil(n_samples / hop))
+    pad_len = n_frames * hop - n_samples
+    if pad_len > 0:
+        e_wind_sq = np.pad(e_wind_sq, (0, pad_len), mode="edge")
+        e_body_sq = np.pad(e_body_sq, (0, pad_len), mode="edge")
+
+    wind_rms = np.sqrt(np.mean(e_wind_sq.reshape(n_frames, hop), axis=1) + 1e-12)
+    body_rms = np.sqrt(np.mean(e_body_sq.reshape(n_frames, hop), axis=1) + 1e-12)
+
+    # 只要 15~125Hz 明顯強過主體或風壓達到絕對門檻，即平順推升動態高通權重
+    ratio = wind_rms / (body_rms * 0.85 + 1e-5)
+    raw_gust = np.clip((ratio - 0.75) * (0.95 * strength), 0.0, 1.0)
+    # 絕對靜音微風保護：極小訊號不亂切
+    raw_gust *= np.clip((wind_rms - 0.002) / 0.012, 0.0, 1.0)
+
+    # 快攻（20ms）慢釋（180ms）包絡平滑，絕無突兀切換音
+    alpha_atk = math.exp(-0.020 / 0.020)
+    alpha_rel = math.exp(-0.020 / 0.180)
+    env = np.empty(n_frames, dtype=np.float64)
+    cur = float(raw_gust[0])
+    env[0] = cur
+    for i in range(1, n_frames):
+        tgt = float(raw_gust[i])
+        if tgt > cur:
+            cur = alpha_atk * cur + (1.0 - alpha_atk) * tgt
+        else:
+            cur = alpha_rel * cur + (1.0 - alpha_rel) * tgt
+        env[i] = cur
+
+    centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * hop
+    sample_idx = np.arange(n_samples, dtype=np.float64)
+    w_gust = np.interp(sample_idx, centers, env).astype(np.float32)[:, np.newaxis]
+
+    out = ((1.0 - w_gust) * base_sig + w_gust * gust_sig).astype(np.float32)
+    return out[:, 0] if was_1d else out
+
+
 def adaptive_wiener_wind_denoise(
     audio: Float32Array,
     sr: int,
@@ -563,22 +662,21 @@ def adaptive_wiener_wind_denoise(
     """旗艦級雙麥互譜陣風追蹤 + MCRA 噪聲基底估計 + Decision-Directed Ephraim-Malah MMSE-LSA 降風噪。
 
     核心技術優勢：
-    1. 4 階零相位高通 + 動態 Sub-115Hz 風壓陣風門控（有諧波支撐保留低頻排氣，純低頻陣風則深切）。
+    1. 時域零相位動態風壓高通（無 STFT 振鈴，徹底消除 20~200Hz 低頻轟隆與水波音）。
     2. 雙麥互譜非相干風噪瞬時估計：瞬間捕捉突發陣風，無須等待統計門檻。
-    3. MCRA + Decision-Directed SNR + Ephraim-Malah MMSE-LSA：徹底消除傳統頻譜閘門的「水聲／音樂噪聲」。
+    3. MCRA + Decision-Directed SNR + Ephraim-Malah MMSE-LSA + 2D 增益平滑：徹底消除音樂噪聲。
     4. 2200Hz 以上 100% 保留原始高頻瞬態與人聲／排氣清脆度，絕不悶音模糊。
     """
     if audio.size == 0:
         return audio.astype(np.float32, copy=True)
 
-    work, was_1d = _ensure_2d(audio.astype(np.float32, copy=True))
+    strength = min(0.95, max(0.10, float(suppression_strength)))
+    gust_hp = min(230.0, max(125.0, float(highpass_hz) + 95.0 + 40.0 * strength))
+    work_in = dynamic_wind_highpass(
+        audio, sr=sr, base_hp_hz=highpass_hz, gust_hp_hz=gust_hp, strength=strength
+    )
+    work, was_1d = _ensure_2d(work_in)
     n_samples, n_channels = work.shape
-
-    safe_hp = min(max(15.0, float(highpass_hz)), sr * 0.4)
-    if n_samples > 32:
-        sos = signal.butter(4, safe_hp, btype="highpass", fs=sr, output="sos")
-        for ch in range(n_channels):
-            work[:, ch] = signal.sosfiltfilt(sos, work[:, ch]).astype(np.float32)
 
     if n_samples < 2048 or float(np.max(np.abs(work))) <= 1e-6:
         return work[:, 0] if was_1d else work
@@ -604,7 +702,6 @@ def adaptive_wiener_wind_denoise(
         stft_list.append(z.astype(np.complex64))
 
     n_freq, n_frames = stft_list[0].shape
-    strength = min(0.95, max(0.10, float(suppression_strength)))
 
     # 頻帶權重：800Hz 以下 100% 作用，800~2200Hz 平滑餘弦過渡，2200Hz 以上 0% 減損（保留絕對通透）
     band_weight = np.ones(n_freq, dtype=np.float64)
@@ -626,30 +723,16 @@ def adaptive_wiener_wind_denoise(
         avg_p = 0.5 * (p_l + p_r)
         # 相干語音/車聲會使 cross_re 接近 avg_p；隨機風噪則使 cross_re 遠小於 avg_p
         raw_uncorr = np.maximum(0.0, avg_p - cross_re)
-        uncorr_wind_psd = ndimage.uniform_filter1d(raw_uncorr, size=3, axis=1, mode="nearest")
+        uncorr_wind_psd = ndimage.uniform_filter1d(raw_uncorr, size=5, axis=1, mode="nearest")
 
-    # 動態 Sub-115Hz 陣風門控（偵測純低頻轟隆但缺乏諧波支撐的陣風）
-    sub_mask = (freqs >= 20.0) & (freqs <= 115.0)
-    tonal_mask = (freqs >= 130.0) & (freqs <= 650.0)
-    sub_gate = np.ones((n_freq, n_frames), dtype=np.float64)
-    if np.any(sub_mask) and np.any(tonal_mask):
-        avg_power = np.mean([np.abs(z) ** 2 for z in stft_list], axis=0)
-        e_sub = np.mean(avg_power[sub_mask, :], axis=0) + eps
-        e_tonal_peak = np.percentile(avg_power[tonal_mask, :], 85, axis=0) + eps
-        # 低頻風壓遠高於中低頻諧波峰值時，判定為風切陣風
-        gust_ratio = e_sub / (e_tonal_peak * 1.4 + eps)
-        sub_att = np.clip(1.0 / (1.0 + np.maximum(0.0, gust_ratio - 1.0) * (1.8 * strength)), 0.14, 1.0)
-        sub_att = ndimage.uniform_filter1d(sub_att, size=5, mode="nearest")
-        sub_gate[sub_mask, :] = sub_att[np.newaxis, :]
-
-    # MCRA + Decision-Directed Ephraim-Malah MMSE-LSA 参数
+    # MCRA + Decision-Directed Ephraim-Malah MMSE-LSA 參數
     min_win_frames = max(5, int(round(1.2 * sr / hop)))
-    alpha_s = 0.80
+    alpha_s = 0.82
     alpha_d = 0.88
     alpha_dd = 0.96
     # 增益底限確保極致自然、絕不產生空洞抽吸感
-    gain_floor = 0.22 - 0.14 * strength  # ~0.10 ~ 0.21 (-13.5dB ~ -20dB)
-    xi_min = 0.04
+    gain_floor = 0.24 - 0.14 * strength  # ~0.11 ~ 0.23
+    xi_min = 0.05
 
     out_channels: list[Float32Array] = []
     for ch in range(n_channels):
@@ -680,12 +763,15 @@ def adaptive_wiener_wind_denoise(
             lam_cur = a_eff * lam_cur + (1.0 - a_eff) * y_pow[active_bins, t_idx]
             lambda_d[:, t_idx] = lam_cur
 
-        # 融合雙麥互譜非相干陣風估計（850Hz 以下權重高，快速鎖定突發側風／迎風）
+        # 融合雙麥互譜非相干陣風估計（950Hz 以下權重高，快速鎖定突發側風／迎風）
         if uncorr_wind_psd is not None:
             low_f = freqs[active_bins] <= 950.0
             if np.any(low_f):
                 w_uncorr = (0.65 * strength) * low_f.astype(np.float64)[:, np.newaxis]
-                lambda_d = np.maximum(lambda_d, (1.0 - w_uncorr) * lambda_d + w_uncorr * uncorr_wind_psd[active_bins, :] * 1.45)
+                lambda_d = np.maximum(
+                    lambda_d,
+                    (1.0 - w_uncorr) * lambda_d + w_uncorr * uncorr_wind_psd[active_bins, :] * 1.45,
+                )
 
         # 4. Decision-Directed 先驗 SNR + Ephraim-Malah MMSE-LSA 增益
         gain_active = np.ones_like(y_freq_smooth)
@@ -709,12 +795,11 @@ def adaptive_wiener_wind_denoise(
             gain_active[:, t_idx] = g_clamped
             prev_gain = g_clamped
 
-        # 輕微頻率平滑並依頻帶權重混入（2200Hz 以上完全不減損）
-        gain_active = ndimage.uniform_filter1d(gain_active, size=3, axis=0, mode="nearest")
+        # 2D 時頻域增益平滑（徹底杜絕低頻水聲／抽吸感）
+        gain_active = ndimage.uniform_filter(gain_active, size=(3, 5), mode="nearest")
         full_gain = np.ones((n_freq, n_frames), dtype=np.float64)
         bw_col = band_weight[active_bins, np.newaxis]
         full_gain[active_bins, :] = (1.0 - bw_col) * 1.0 + bw_col * gain_active
-        full_gain *= sub_gate
 
         z_clean = z * full_gain.astype(np.float32)
         _, rec = signal.istft(

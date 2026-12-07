@@ -108,23 +108,23 @@ class ProcessConfig:
     """七階段聲學處理管線完整組態。"""
 
     preset: PresetKey = "standard"
-    highpass_hz: float = 65.0
-    denoise_prop_decrease: float = 0.68
-    coherence_floor: float = 0.38
+    highpass_hz: float = 75.0
+    denoise_prop_decrease: float = 0.72
+    coherence_floor: float = 0.36
     coherence_exponent: float = 1.25
-    coherence_cutoff_hz: float = 950.0
+    coherence_cutoff_hz: float = 650.0
     asymmetric_trigger_db: float = 4.0
-    harmonic_restore_strength: float = 0.78
+    harmonic_restore_strength: float = 0.75
     low_shelf_hz: float = 160.0
-    low_shelf_db: float = 2.0
+    low_shelf_db: float = -1.0
     mid_peak_hz: float = 2800.0
-    mid_peak_db: float = 2.4
+    mid_peak_db: float = 1.8
     mid_peak_q: float = 0.90
     high_shelf_hz: float = 5500.0
-    high_shelf_db: float = 2.2
-    drive_db: float = 0.8
+    high_shelf_db: float = 2.0
+    drive_db: float = 0.0
     compressor_threshold_db: float = -14.0
-    compressor_ratio: float = 2.1
+    compressor_ratio: float = 2.0
     limiter_threshold_db: float = -1.0
     normalize_lufs: bool = True
     target_lufs: float = -14.0
@@ -165,32 +165,34 @@ def get_preset_config(preset: PresetKey) -> ProcessConfig:
     if preset == "exhaust":
         return ProcessConfig(
             preset="exhaust",
-            highpass_hz=45.0,
-            denoise_prop_decrease=0.60,
+            highpass_hz=55.0,
+            denoise_prop_decrease=0.62,
             coherence_floor=0.45,
             coherence_exponent=1.10,
-            harmonic_restore_strength=0.90,
-            low_shelf_db=4.5,
-            mid_peak_db=3.2,
-            high_shelf_db=2.6,
-            drive_db=1.4,
+            coherence_cutoff_hz=550.0,
+            harmonic_restore_strength=0.88,
+            low_shelf_db=1.5,
+            mid_peak_db=2.2,
+            high_shelf_db=1.5,
+            drive_db=0.6,
             compressor_threshold_db=-13.5,
-            compressor_ratio=2.4,
+            compressor_ratio=2.2,
         )
     if preset == "strong_wind":
         return ProcessConfig(
             preset="strong_wind",
-            highpass_hz=95.0,
-            denoise_prop_decrease=0.78,
-            coherence_floor=0.24,
-            coherence_exponent=1.65,
-            harmonic_restore_strength=0.72,
-            low_shelf_db=1.0,
-            mid_peak_db=2.6,
-            high_shelf_db=2.0,
-            drive_db=0.6,
+            highpass_hz=105.0,
+            denoise_prop_decrease=0.82,
+            coherence_floor=0.26,
+            coherence_exponent=1.55,
+            coherence_cutoff_hz=720.0,
+            harmonic_restore_strength=0.68,
+            low_shelf_db=-2.5,
+            mid_peak_db=1.6,
+            high_shelf_db=2.2,
+            drive_db=0.0,
             compressor_threshold_db=-15.0,
-            compressor_ratio=2.2,
+            compressor_ratio=2.0,
         )
     return ProcessConfig(preset="standard")
 

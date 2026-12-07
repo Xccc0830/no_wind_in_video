@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 APP_NAME: str = "WindCut Studio"
-APP_VERSION: str = "2.5.0"
+APP_VERSION: str = "2.6.0"
 PUBLISHER: str = "WindCut Audio Lab"
 
 WEBSITE_URL: str = "https://windcut.audio"

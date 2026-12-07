@@ -102,6 +102,45 @@ def _build_dsp_rack(config: ProcessConfig, sr: int, adaptive_hp_hz: float) -> Co
     )
 
 
+def _compute_ai_speech_mask(ai_audio: Float32Array, sr: int) -> Float32Array:
+    """依據 AI 降噪輸出能量計算 20ms 平滑語音活躍度遮罩 (0.0~1.0)。
+
+    有人聲時權重趨近 1.0（採用 48kHz AI 純淨人聲）；
+    無人聲（車聲／環境音／騎乘）時平滑回退至 Clean Pro DSP，避免語音 AI 把環境聲抹除至 -88dB。
+    """
+    n_samples = ai_audio.shape[0]
+    if n_samples == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    mono = np.mean(ai_audio, axis=1) if ai_audio.ndim == 2 else ai_audio
+    hop = max(64, int(round(0.020 * sr)))
+    n_frames = max(1, math.ceil(n_samples / hop))
+    pad_len = n_frames * hop - n_samples
+    sq = mono.astype(np.float64) ** 2
+    if pad_len > 0:
+        sq = np.pad(sq, (0, pad_len), mode="edge")
+    rms = np.sqrt(np.mean(sq.reshape(n_frames, hop), axis=1) + 1e-12)
+
+    # -44 dBFS (~0.0063) 起平滑啟動，-28 dBFS (~0.04) 達全權重 1.0
+    raw_mask = np.clip((rms - 0.006) / 0.025, 0.0, 1.0)
+    alpha_atk = math.exp(-0.020 / 0.020)
+    alpha_rel = math.exp(-0.020 / 0.220)
+    env = np.empty(n_frames, dtype=np.float64)
+    cur = float(raw_mask[0])
+    env[0] = cur
+    for i in range(1, n_frames):
+        tgt = float(raw_mask[i])
+        if tgt > cur:
+            cur = alpha_atk * cur + (1.0 - alpha_atk) * tgt
+        else:
+            cur = alpha_rel * cur + (1.0 - alpha_rel) * tgt
+        env[i] = cur
+
+    centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * hop
+    sample_idx = np.arange(n_samples, dtype=np.float64)
+    return np.interp(sample_idx, centers, env).astype(np.float32)
+
+
 class CommercialAudioPipeline:
     """七階段常數記憶體串流聲學處理管線（60s 核心段 + 2s 緩衝 + 150ms Overlap-Save）。"""
 
@@ -132,13 +171,13 @@ class CommercialAudioPipeline:
         stage1, declipped_count = declip_audio_with_stats(segment, threshold=0.985, max_burst_samples=56)
         _check_cancel(cancel_event)
 
-        # 階段 2：雙麥非對稱側風避風融合
+        # 階段 2：雙麥非對稱側風避風融合（保留各自相位 + M/S 低頻側風衰減）
         stage2, shield_pct = fuse_asymmetric_wind_stereo(
             stage1, sr=sr, trigger_db=config.asymmetric_trigger_db
         )
         _check_cancel(cancel_event)
 
-        # 階段 3：立體聲相干抑風
+        # 階段 3：立體聲相干抑風（僅作用於風噪主頻帶）
         stage3 = suppress_uncorrelated_stereo_wind(
             stage2,
             sr=sr,
@@ -148,56 +187,58 @@ class CommercialAudioPipeline:
         )
         _check_cancel(cancel_event)
 
-        # 階段 4：核心降風噪（AI 神經網路直接 100% 輸出避免混回底層風噪；DSP 模式依頻譜平坦度平滑混音）
-        if config.preset == "exhaust" and self._backend.is_ai:
-            # 排氣聲浪模式保留完整機械與排氣泛音，採用 Pro DSP 引擎
-            from engine.backends import SpectralWindBackend
+        # 階段 4：雙路徑融合降風噪（語音由 48kHz AI 精修；非語音／車聲／環境由零振鈴 Pro DSP 處理）
+        from engine.backends import SpectralWindBackend
 
-            denoised = SpectralWindBackend().denoise(
-                stage3,
-                sr=sr,
-                highpass_hz=config.highpass_hz,
-                prop_decrease=config.denoise_prop_decrease,
-            )
-            flatness = _compute_spectral_flatness(stage3, sr=sr)
-            wet_mix = min(1.0, max(0.75, 0.75 + flatness * 0.30))
-            stage4 = (wet_mix * denoised + (1.0 - wet_mix) * stage3).astype(np.float32)
-        elif self._backend.is_ai:
-            stage4 = self._backend.denoise(
-                stage3,
-                sr=sr,
-                highpass_hz=config.highpass_hz,
-                prop_decrease=config.denoise_prop_decrease,
-            )
-        else:
-            denoised = self._backend.denoise(
-                stage3,
-                sr=sr,
-                highpass_hz=config.highpass_hz,
-                prop_decrease=config.denoise_prop_decrease,
-            )
-            flatness = _compute_spectral_flatness(stage3, sr=sr)
-            wet_mix = min(1.0, max(0.80, 0.80 + flatness * 0.25))
-            stage4 = (wet_mix * denoised + (1.0 - wet_mix) * stage3).astype(np.float32)
+        dsp_denoised = SpectralWindBackend().denoise(
+            stage3,
+            sr=sr,
+            highpass_hz=config.highpass_hz,
+            prop_decrease=config.denoise_prop_decrease,
+        )
         _check_cancel(cancel_event)
 
-        # 階段 5：引擎諧波保護（AI 模式下僅在排氣聲浪模式啟用，避免把含風噪尖峰貼回乾淨 AI 音軌）
+        speech_mask: Float32Array | None = None
         if self._backend.is_ai and config.preset != "exhaust":
-            stage5 = stage4
-            harmonic_pct = 100.0
+            ai_denoised = self._backend.denoise(
+                stage2,
+                sr=sr,
+                highpass_hz=max(75.0, config.highpass_hz),
+                prop_decrease=config.denoise_prop_decrease,
+            )
+            speech_mask = _compute_ai_speech_mask(ai_denoised, sr=sr)
+            w_ai = speech_mask[:, np.newaxis] if ai_denoised.ndim == 2 else speech_mask
+            stage4 = (w_ai * ai_denoised + (1.0 - w_ai) * dsp_denoised).astype(np.float32)
         else:
+            stage4 = dsp_denoised
+        _check_cancel(cancel_event)
+
+        # 階段 5：引擎諧波保護（僅針對非語音段落或純聲浪模式，避免把風噪尖峰貼回人聲）
+        if config.preset == "exhaust":
             stage5, harmonic_pct = protect_engine_harmonics(
                 raw_audio=stage2,
                 denoised_audio=stage4,
                 sr=sr,
                 strength=config.harmonic_restore_strength,
             )
+        else:
+            dsp_harm, harmonic_pct = protect_engine_harmonics(
+                raw_audio=stage2,
+                denoised_audio=dsp_denoised,
+                sr=sr,
+                strength=config.harmonic_restore_strength * 0.65,
+            )
+            if speech_mask is not None:
+                w_ai = speech_mask[:, np.newaxis] if stage4.ndim == 2 else speech_mask
+                stage5 = (w_ai * stage4 + (1.0 - w_ai) * dsp_harm).astype(np.float32)
+            else:
+                stage5 = dsp_harm
         _check_cancel(cancel_event)
 
-        # 階段 6：依剩餘低頻風壓微調高通 + CommercialDspRack 車輛聲浪重塑
+        # 階段 6：依剩餘低頻風壓微調高通 + CommercialDspRack 乾淨母帶重塑
         residual_low_db = _measure_low_band_ratio_db(stage5, sr=sr)
-        extra_hp = max(0.0, min(20.0, (residual_low_db + 2.0) * 1.6))
-        adaptive_hp = min(160.0, config.highpass_hz + extra_hp)
+        extra_hp = max(0.0, min(35.0, (residual_low_db + 3.0) * 2.2))
+        adaptive_hp = min(180.0, config.highpass_hz + extra_hp)
         rack = _build_dsp_rack(config, sr=sr, adaptive_hp_hz=adaptive_hp)
         stage6 = rack.process(stage5, preserve_state=False)
 
@@ -346,7 +387,7 @@ class CommercialAudioPipeline:
                 desired_gain_db = config.target_lufs - measured_lufs
                 max_safe_gain_db = config.target_true_peak_dbtp - measured_dbtp
                 # 避免大幅拉升純靜音底噪，並嚴格確保真實峰值不超過 target_true_peak_dbtp
-                applied_gain_db = min(desired_gain_db, max_safe_gain_db, 18.0)
+                applied_gain_db = min(desired_gain_db, max_safe_gain_db, 8.0)
                 linear_gain = float(10.0 ** (applied_gain_db / 20.0))
                 peak_ceiling = float(10.0 ** (config.target_true_peak_dbtp / 20.0)) * 0.98
 
