@@ -114,10 +114,11 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          Get-ChildItem -Path release -File -Exclude "SHA256SUMS.txt" | ForEach-Object {
+          Get-ChildItem -Path release -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           } | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8
+          Get-Content "release\SHA256SUMS.txt"
 
       - name: Upload GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
