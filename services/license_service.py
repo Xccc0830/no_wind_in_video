@@ -80,7 +80,11 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     return b"".join(blocks)[:length]
 
 
-def _dpapi_protect(plaintext: bytes) -> bytes:
+def _dpapi_entropy_bytes(machine_id: str) -> bytes:
+    return _DPAPI_ENTROPY + b"|" + machine_id.encode("utf-8")
+
+
+def _dpapi_protect(plaintext: bytes, machine_id: str) -> bytes:
     import ctypes
     from ctypes import wintypes
 
@@ -93,10 +97,11 @@ def _dpapi_protect(plaintext: bytes) -> bytes:
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+    entropy = _dpapi_entropy_bytes(machine_id)
     in_buf = (ctypes.c_ubyte * len(plaintext)).from_buffer_copy(plaintext)
-    ent_buf = (ctypes.c_ubyte * len(_DPAPI_ENTROPY)).from_buffer_copy(_DPAPI_ENTROPY)
+    ent_buf = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
     in_blob = _DataBlob(len(plaintext), in_buf)
-    ent_blob = _DataBlob(len(_DPAPI_ENTROPY), ent_buf)
+    ent_blob = _DataBlob(len(entropy), ent_buf)
     out_blob = _DataBlob()
 
     ok = crypt32.CryptProtectData(
@@ -116,7 +121,7 @@ def _dpapi_protect(plaintext: bytes) -> bytes:
         kernel32.LocalFree(out_blob.pbData)
 
 
-def _dpapi_unprotect(ciphertext: bytes) -> bytes:
+def _dpapi_unprotect(ciphertext: bytes, machine_id: str) -> bytes:
     import ctypes
     from ctypes import wintypes
 
@@ -129,10 +134,11 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+    entropy = _dpapi_entropy_bytes(machine_id)
     in_buf = (ctypes.c_ubyte * len(ciphertext)).from_buffer_copy(ciphertext)
-    ent_buf = (ctypes.c_ubyte * len(_DPAPI_ENTROPY)).from_buffer_copy(_DPAPI_ENTROPY)
+    ent_buf = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
     in_blob = _DataBlob(len(ciphertext), in_buf)
-    ent_blob = _DataBlob(len(_DPAPI_ENTROPY), ent_buf)
+    ent_blob = _DataBlob(len(entropy), ent_buf)
     out_blob = _DataBlob()
 
     ok = crypt32.CryptUnprotectData(
@@ -153,11 +159,11 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:
 
 
 def encrypt_license_blob(plaintext: bytes, machine_id: str | None = None) -> bytes:
-    """加密授權憑證（Windows 使用 DPAPI，其餘平台使用綁定 Machine ID 之 HMAC 認證加密）。"""
-    if sys.platform == "win32":
-        return b"WCDPAPI1" + _dpapi_protect(plaintext)
-
+    """加密授權憑證（Windows 使用綁定 Machine ID 之 DPAPI，其餘平台使用 HMAC 認證加密）。"""
     mid = machine_id or compute_machine_id()
+    if sys.platform == "win32":
+        return b"WCDPAPI1" + _dpapi_protect(plaintext, mid)
+
     key = _derive_fallback_key(mid)
     nonce = secrets.token_bytes(16)
     stream = _keystream(key, nonce, len(plaintext))
@@ -168,10 +174,11 @@ def encrypt_license_blob(plaintext: bytes, machine_id: str | None = None) -> byt
 
 def decrypt_license_blob(blob: bytes, machine_id: str | None = None) -> bytes:
     """解密授權憑證並驗證完整性。"""
+    mid = machine_id or compute_machine_id()
     if blob.startswith(b"WCDPAPI1"):
         if sys.platform != "win32":
             raise ValueError("此授權憑證僅限於原 Windows 系統解密")
-        return _dpapi_unprotect(blob[8:])
+        return _dpapi_unprotect(blob[8:], mid)
 
     min_len = len(_BLOB_MAGIC) + 16 + 32
     if len(blob) < min_len or not blob.startswith(_BLOB_MAGIC):
