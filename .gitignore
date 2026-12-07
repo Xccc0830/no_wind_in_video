@@ -1,0 +1,28 @@
+# Python 虛擬環境與快取
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*$py.class
+
+# 外部二進位檔與模型
+bin/*
+!bin/.gitkeep
+models/*.onnx
+!models/.gitkeep
+
+# 打包與發行產物
+build/
+dist/
+release/
+
+# 自動產生的圖片素材
+assets/*
+!assets/.gitkeep
+
+# 本機測試與紀錄檔
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

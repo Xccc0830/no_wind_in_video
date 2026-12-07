@@ -1,0 +1,126 @@
+name: Release WindCut Studio
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "發行版本號（例如 2.0.0）"
+        required: false
+        default: "2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $ver = "${{ inputs.version }}"
+          }
+          echo "app_version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Install commercial dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run automated commercial acceptance tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -v
+
+      - name: Generate application icons and wizard banners
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python scripts/generate_assets.py
+
+      - name: Build with PyInstaller (--onedir, zero GPL dependencies)
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm windcut_studio.spec
+
+      - name: Optional Windows Code Signing (Main Executable)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Host "未設定 WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD，略過數位簽章步驟。"
+            exit 0
+          }
+          $pfxPath = "$env:TEMP\windcut_cert.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            throw "找不到 Windows SDK signtool.exe"
+          }
+          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\WindCutStudio\WindCutStudio.exe"
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+
+      - name: Compile Inno Setup 6 Installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          & $iscc "/DMyAppVersion=${{ steps.meta.outputs.app_version }}" "installer\windcut_studio.iss"
+
+      - name: Optional Windows Code Signing (Setup Installer)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Host "未設定憑證 Secrets，略過安裝精靈數位簽章。"
+            exit 0
+          }
+          $pfxPath = "$env:TEMP\windcut_cert.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $setupExe = Get-ChildItem "release\WindCutStudio_Setup_*.exe" | Select-Object -First 1
+          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setupExe.FullName
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path release -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release\WindCutStudio_Setup_*.exe
+            release\SHA256SUMS.txt
+          generate_release_notes: true

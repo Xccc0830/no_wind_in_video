@@ -1,0 +1,554 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+from numpy.typing import NDArray
+from scipy import ndimage, signal
+from scipy.interpolate import CubicSpline
+
+Float32Array = NDArray[np.float32]
+Float64Array = NDArray[np.float64]
+
+
+def _ensure_2d(audio: Float32Array) -> tuple[Float32Array, bool]:
+    """將 1D 音訊暫時擴展為 (N, 1)，並回傳是否原本為 1D。"""
+    if audio.ndim == 1:
+        return audio[:, np.newaxis], True
+    return audio, False
+
+
+def _match_length(arr: Float32Array, target_len: int) -> Float32Array:
+    """確保輸出音訊與目標取樣數完全一致。"""
+    cur_len = arr.shape[0]
+    if cur_len == target_len:
+        return arr
+    if cur_len > target_len:
+        return arr[:target_len]
+    pad_width = ((0, target_len - cur_len),) + ((0, 0),) * (arr.ndim - 1)
+    return np.pad(arr, pad_width, mode="constant")
+
+
+def declip_audio_with_stats(
+    audio: Float32Array,
+    threshold: float = 0.985,
+    max_burst_samples: int = 56,
+) -> tuple[Float32Array, int]:
+    """偵測 >= threshold 連續短時削波區段（<= max_burst_samples），以 CubicSpline 重建波峰並回傳修復次數。"""
+    if audio.size == 0:
+        return audio.astype(np.float32, copy=True), 0
+
+    work, was_1d = _ensure_2d(audio.astype(np.float32, copy=True))
+    n_samples, n_channels = work.shape
+    repaired_bursts = 0
+    context = 6
+
+    for ch in range(n_channels):
+        sig = work[:, ch]
+        clipped = np.abs(sig) >= threshold
+        if not np.any(clipped):
+            continue
+
+        # 找出連續 True 區段的起訖索引
+        padded = np.concatenate(([False], clipped, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+
+        for start, end in zip(starts.tolist(), ends.tolist()):
+            burst_len = end - start
+            if burst_len <= 0 or burst_len > max_burst_samples:
+                continue
+
+            left_start = max(0, start - context)
+            right_end = min(n_samples, end + context)
+
+            left_idx = np.arange(left_start, start, dtype=np.float64)
+            right_idx = np.arange(end, right_end, dtype=np.float64)
+
+            # 確保前後都有足夠未削波點供三次樣條內插
+            left_idx = left_idx[~clipped[left_start:start]]
+            right_idx = right_idx[~clipped[end:right_end]]
+            if left_idx.size < 2 or right_idx.size < 2:
+                continue
+
+            anchor_x = np.concatenate((left_idx, right_idx))
+            anchor_y = sig[anchor_x.astype(np.int64)].astype(np.float64)
+
+            spline = CubicSpline(anchor_x, anchor_y, bc_type="natural")
+            target_x = np.arange(start, end, dtype=np.float64)
+            reconstructed = spline(target_x)
+
+            # 保留原始削波方向，避免過度震盪並限制在合理峰值範圍
+            sign_ref = float(np.sign(np.mean(sig[start:end])))
+            if sign_ref > 0:
+                reconstructed = np.maximum(reconstructed, threshold * 0.92)
+            elif sign_ref < 0:
+                reconstructed = np.minimum(reconstructed, -threshold * 0.92)
+            reconstructed = np.clip(reconstructed, -1.35, 1.35)
+
+            sig[start:end] = reconstructed.astype(np.float32)
+            repaired_bursts += 1
+
+        work[:, ch] = sig
+
+    result = work[:, 0] if was_1d else work
+    return result.astype(np.float32, copy=False), repaired_bursts
+
+
+def fuse_asymmetric_wind_stereo(
+    audio: Float32Array,
+    sr: int,
+    trigger_db: float = 4.0,
+) -> tuple[Float32Array, float]:
+    """雙麥非對稱側風避風融合。
+
+    比較 25~200Hz 左右聲道風壓能量差（> trigger_db 時觸發）：
+    - 500Hz 以下平滑融合複數頻譜（向背風側乾淨麥克風靠攏）
+    - 500~1600Hz 僅以背風側幅度作為限幅上限，保留原始相位杜絕梳狀濾波失真
+    """
+    if audio.ndim != 2 or audio.shape[1] < 2 or audio.shape[0] < 1024:
+        return audio.astype(np.float32, copy=True), 0.0
+
+    n_samples = audio.shape[0]
+    n_fft = 2048
+    hop = 512
+    win = np.hanning(n_fft).astype(np.float32)
+
+    freqs, _, z_left = signal.stft(
+        audio[:, 0], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+    )
+    _, _, z_right = signal.stft(
+        audio[:, 1], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+    )
+
+    wind_band = (freqs >= 25.0) & (freqs <= 200.0)
+    low_band = freqs < 500.0
+    mid_band = (freqs >= 500.0) & (freqs <= 1600.0)
+
+    eps = 1e-10
+    p_left = np.mean(np.abs(z_left[wind_band, :]) ** 2, axis=0) + eps
+    p_right = np.mean(np.abs(z_right[wind_band, :]) ** 2, axis=0) + eps
+    diff_db = 10.0 * np.log10(p_left / p_right)
+
+    active_mask = np.abs(diff_db) > trigger_db
+    shield_pct = float(np.mean(active_mask) * 100.0)
+
+    if not np.any(active_mask):
+        return audio.astype(np.float32, copy=True), 0.0
+
+    # 計算平滑時間權重，避免幀間切換產生突變
+    # w_left_windy > 0 表示左側風較大（右側為背風側），反之亦然
+    raw_strength = np.clip((np.abs(diff_db) - trigger_db) / 8.0, 0.0, 1.0)
+    smooth_strength = ndimage.uniform_filter1d(raw_strength, size=5, mode="nearest")
+
+    left_windy = diff_db > trigger_db
+    right_windy = diff_db < -trigger_db
+
+    z_out_l = z_left.copy()
+    z_out_r = z_right.copy()
+
+    # 500Hz 以下：向背風側複數頻譜平滑融合（迎風側最多取 85% 背風側複數頻譜）
+    low_idx = np.flatnonzero(low_band)
+    if low_idx.size > 0:
+        alpha_l = (0.85 * smooth_strength * left_windy.astype(np.float64))[np.newaxis, :]
+        alpha_r = (0.85 * smooth_strength * right_windy.astype(np.float64))[np.newaxis, :]
+
+        z_out_l[low_idx, :] = (1.0 - alpha_l) * z_left[low_idx, :] + alpha_l * z_right[low_idx, :]
+        z_out_r[low_idx, :] = (1.0 - alpha_r) * z_right[low_idx, :] + alpha_r * z_left[low_idx, :]
+
+    # 500~1600Hz：僅以背風側幅度限幅，完全保留原聲道相位杜絕梳狀濾波
+    mid_idx = np.flatnonzero(mid_band)
+    if mid_idx.size > 0:
+        mag_l = np.abs(z_left[mid_idx, :])
+        mag_r = np.abs(z_right[mid_idx, :])
+        phase_l = z_left[mid_idx, :] / np.maximum(mag_l, eps)
+        phase_r = z_right[mid_idx, :] / np.maximum(mag_r, eps)
+
+        cap_ratio = 1.12
+        # 左側迎風時，左側幅度受限於右側幅度 * cap_ratio
+        if np.any(left_windy):
+            lw = left_windy
+            capped_l = np.minimum(mag_l[:, lw], mag_r[:, lw] * cap_ratio)
+            blend = smooth_strength[lw][np.newaxis, :]
+            new_mag_l = (1.0 - blend) * mag_l[:, lw] + blend * capped_l
+            z_out_l[np.ix_(mid_idx, lw)] = new_mag_l * phase_l[:, lw]
+
+        # 右側迎風時，右側幅度受限於左側幅度 * cap_ratio
+        if np.any(right_windy):
+            rw = right_windy
+            capped_r = np.minimum(mag_r[:, rw], mag_l[:, rw] * cap_ratio)
+            blend = smooth_strength[rw][np.newaxis, :]
+            new_mag_r = (1.0 - blend) * mag_r[:, rw] + blend * capped_r
+            z_out_r[np.ix_(mid_idx, rw)] = new_mag_r * phase_r[:, rw]
+
+    _, out_l = signal.istft(
+        z_out_l, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+    )
+    _, out_r = signal.istft(
+        z_out_r, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+    )
+
+    stacked = np.stack(
+        (_match_length(out_l.astype(np.float32), n_samples), _match_length(out_r.astype(np.float32), n_samples)),
+        axis=1,
+    )
+    return stacked.astype(np.float32, copy=False), round(shield_pct, 2)
+
+
+def suppress_uncorrelated_stereo_wind(
+    audio: Float32Array,
+    sr: int,
+    floor: float = 0.25,
+    exponent: float = 1.45,
+    cutoff_hz: float = 2400.0,
+) -> Float32Array:
+    """計算左右聲道短時平均 Magnitude-Squared Coherence，在 cutoff_hz 以下依相干度壓制隨機風噪。"""
+    if audio.ndim != 2 or audio.shape[1] < 2 or audio.shape[0] < 1024:
+        return audio.astype(np.float32, copy=True)
+
+    n_samples = audio.shape[0]
+    n_fft = 2048
+    hop = 512
+    win = np.hanning(n_fft).astype(np.float32)
+
+    freqs, _, z_l = signal.stft(
+        audio[:, 0], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+    )
+    _, _, z_r = signal.stft(
+        audio[:, 1], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+    )
+
+    eps = 1e-12
+    # 沿時間軸做 5-frame 短時平均以估計 MSC
+    s_ll = ndimage.uniform_filter1d(np.abs(z_l) ** 2, size=5, axis=1, mode="nearest")
+    s_rr = ndimage.uniform_filter1d(np.abs(z_r) ** 2, size=5, axis=1, mode="nearest")
+    s_lr = ndimage.uniform_filter1d(np.real(z_l * np.conj(z_r)), size=5, axis=1, mode="nearest") + 1j * ndimage.uniform_filter1d(
+        np.imag(z_l * np.conj(z_r)), size=5, axis=1, mode="nearest"
+    )
+
+    msc = np.clip((np.abs(s_lr) ** 2) / (s_ll * s_rr + eps), 0.0, 1.0)
+    raw_gain = floor + (1.0 - floor) * (msc ** exponent)
+
+    # 在 0.75 * cutoff_hz 至 cutoff_hz 之間平滑過渡至 1.0（保留高頻空間感）
+    trans_start = cutoff_hz * 0.75
+    freq_weight = np.ones_like(freqs, dtype=np.float64)
+    below = freqs <= trans_start
+    trans = (freqs > trans_start) & (freqs <= cutoff_hz)
+    above = freqs > cutoff_hz
+    freq_weight[below] = 1.0
+    if np.any(trans):
+        freq_weight[trans] = 1.0 - (freqs[trans] - trans_start) / max(1.0, cutoff_hz - trans_start)
+    freq_weight[above] = 0.0
+
+    fw = freq_weight[:, np.newaxis]
+    final_gain = (1.0 - fw) * 1.0 + fw * raw_gain
+    # 輕微時域平滑防止音樂噪聲
+    final_gain = ndimage.uniform_filter1d(final_gain, size=3, axis=1, mode="nearest").astype(np.float32)
+
+    _, out_l = signal.istft(
+        z_l * final_gain, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+    )
+    _, out_r = signal.istft(
+        z_r * final_gain, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+    )
+
+    stacked = np.stack(
+        (_match_length(out_l.astype(np.float32), n_samples), _match_length(out_r.astype(np.float32), n_samples)),
+        axis=1,
+    )
+    return stacked.astype(np.float32, copy=False)
+
+
+def protect_engine_harmonics(
+    raw_audio: Float32Array,
+    denoised_audio: Float32Array,
+    sr: int,
+    strength: float = 0.72,
+) -> tuple[Float32Array, float]:
+    """以 2048-point STFT 沿頻率軸做 15-bin median_filter 估計寬頻風噪基底，在 75~4800Hz 補回被過度壓低的引擎諧波。"""
+    if raw_audio.size == 0 or strength <= 0.0:
+        return denoised_audio.astype(np.float32, copy=True), 0.0
+
+    raw_2d, was_1d = _ensure_2d(raw_audio.astype(np.float32, copy=False))
+    den_2d, _ = _ensure_2d(denoised_audio.astype(np.float32, copy=False))
+    n_samples, n_channels = raw_2d.shape
+    if n_samples < 1024:
+        res = den_2d[:, 0] if was_1d else den_2d
+        return res.astype(np.float32, copy=True), 0.0
+
+    n_fft = 2048
+    hop = 512
+    win = np.hanning(n_fft).astype(np.float32)
+    eps = 1e-10
+    protected_ratios: list[float] = []
+    out_channels: list[Float32Array] = []
+
+    for ch in range(n_channels):
+        freqs, _, z_raw = signal.stft(
+            raw_2d[:, ch], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+        )
+        _, _, z_den = signal.stft(
+            den_2d[:, ch], fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+        )
+
+        mag_raw = np.abs(z_raw)
+        mag_den = np.abs(z_den)
+        # 沿頻率軸做 15-bin 中位數濾波估計寬頻風噪基底
+        noise_floor = ndimage.median_filter(mag_raw, size=(15, 1), mode="nearest")
+
+        engine_band = (freqs >= 115.0) & (freqs <= 4800.0)
+        band_idx = np.flatnonzero(engine_band)
+        z_out = z_den.copy()
+
+        if band_idx.size > 0:
+            raw_band = mag_raw[band_idx, :]
+            den_band = mag_den[band_idx, :]
+            floor_band = noise_floor[band_idx, :]
+
+            prev_bin = np.roll(mag_raw, 1, axis=0)[band_idx, :]
+            next_bin = np.roll(mag_raw, -1, axis=0)[band_idx, :]
+            local_avg = 0.5 * (prev_bin + next_bin)
+
+            # 諧波尖峰判定：顯著高於寬頻風噪基底（> 2.1 倍）、為局部頻率尖峰且高於極小底噪門檻
+            harmonic_mask = (raw_band > floor_band * 2.1) & (raw_band > local_avg * 1.02) & (raw_band > 1e-4)
+            # 突出能量（扣除基底後仍屬諧波主體）
+            prominence = np.maximum(0.0, raw_band - floor_band * 0.65)
+            target_mag = np.maximum(den_band, prominence)
+            blended_mag = den_band + strength * np.maximum(0.0, target_mag - den_band) * harmonic_mask
+
+            phase_den = z_den[band_idx, :] / np.maximum(den_band, eps)
+            z_out[band_idx, :] = blended_mag * phase_den
+
+            total_harm = int(np.sum(harmonic_mask))
+            if total_harm > 0:
+                restored_count = int(np.sum(harmonic_mask & (blended_mag > den_band * 1.02)))
+                protected_ratios.append((restored_count / total_harm) * 100.0)
+
+        _, rec = signal.istft(
+            z_out, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+        )
+        out_channels.append(_match_length(rec.astype(np.float32), n_samples))
+
+    merged = out_channels[0] if was_1d else np.stack(out_channels, axis=1)
+    avg_pct = float(np.mean(protected_ratios)) if protected_ratios else 0.0
+    return merged.astype(np.float32, copy=False), round(min(100.0, avg_pct), 2)
+
+
+def _design_k_weighting_filters(sr: int) -> tuple[Float64Array, Float64Array, Float64Array, Float64Array]:
+    """依 ITU-R BS.1770-4（支援常見取樣率與雙線性變換通用係數）建立 K-Weighting 雙二階濾波器。"""
+    # Stage 1: High-shelf pre-filter (+4 dB @ ~1681.97 Hz)
+    f0 = 1681.974450955533
+    g_db = 3.999843853973347
+    q1 = 0.7071752369554196
+    k1 = math.tan(math.pi * f0 / sr)
+    vh = 10.0 ** (g_db / 20.0)
+    vb = vh ** 0.4996667741545416
+    a0_1 = 1.0 + k1 / q1 + k1 * k1
+    b1 = np.array(
+        [
+            (vh + vb * k1 / q1 + k1 * k1) / a0_1,
+            2.0 * (k1 * k1 - vh) / a0_1,
+            (vh - vb * k1 / q1 + k1 * k1) / a0_1,
+        ],
+        dtype=np.float64,
+    )
+    a1 = np.array(
+        [
+            1.0,
+            2.0 * (k1 * k1 - 1.0) / a0_1,
+            (1.0 - k1 / q1 + k1 * k1) / a0_1,
+        ],
+        dtype=np.float64,
+    )
+
+    # Stage 2: High-pass RLB weighting (~38.135 Hz)
+    f2 = 38.13547087602444
+    q2 = 0.5003270373238773
+    k2 = math.tan(math.pi * f2 / sr)
+    a0_2 = 1.0 + k2 / q2 + k2 * k2
+    b2 = np.array([1.0, -2.0, 1.0], dtype=np.float64) / a0_2
+    a2 = np.array(
+        [
+            1.0,
+            2.0 * (k2 * k2 - 1.0) / a0_2,
+            (1.0 - k2 / q2 + k2 * k2) / a0_2,
+        ],
+        dtype=np.float64,
+    )
+    return b1, a1, b2, a2
+
+
+@dataclass(slots=True)
+class StreamingTruePeakLufsMeter:
+    """常數記憶體串流版 ITU-R BS.1770-4 K-Weighting 雙閘門響度與 4x 超取樣真實峰值量測器。"""
+
+    sample_rate: int
+    channels: int = 2
+    _b1: Float64Array = field(init=False)
+    _a1: Float64Array = field(init=False)
+    _b2: Float64Array = field(init=False)
+    _a2: Float64Array = field(init=False)
+    _zi1: list[Float64Array] = field(init=False, default_factory=list)
+    _zi2: list[Float64Array] = field(init=False, default_factory=list)
+    _step_samples: int = field(init=False)
+    _step_energies: list[float] = field(init=False, default_factory=list)
+    _pending_sq: list[Float64Array] = field(init=False, default_factory=list)
+    _pending_len: int = field(init=False, default=0)
+    _max_sample_peak: float = field(init=False, default=0.0)
+    _max_true_peak: float = field(init=False, default=0.0)
+
+    def __post_init__(self) -> None:
+        self._b1, self._a1, self._b2, self._a2 = _design_k_weighting_filters(self.sample_rate)
+        zi1_base = signal.lfilter_zi(self._b1, self._a1) * 0.0
+        zi2_base = signal.lfilter_zi(self._b2, self._a2) * 0.0
+        self._zi1 = [zi1_base.copy() for _ in range(self.channels)]
+        self._zi2 = [zi2_base.copy() for _ in range(self.channels)]
+        # 100ms 步進（400ms 視窗 = 4 個 100ms 子區塊）
+        self._step_samples = max(1, int(round(self.sample_rate * 0.1)))
+
+    def process_chunk(self, audio: Float32Array) -> None:
+        """串流輸入一段音訊，更新跨段濾波狀態、100ms 子區塊能量與 4x 超取樣真實峰值。"""
+        if audio.size == 0:
+            return
+        work, _ = _ensure_2d(audio.astype(np.float32, copy=False))
+        n_samples, n_ch = work.shape
+        if n_ch != self.channels:
+            # 若聲道數不符，調整或截斷至初始化聲道數
+            if n_ch < self.channels:
+                work = np.repeat(work[:, :1], self.channels, axis=1)
+            else:
+                work = work[:, : self.channels]
+
+        # 1. 4x 真實峰值（對高振幅區塊執行 4x resample_poly 超取樣）
+        abs_work = np.abs(work)
+        chunk_peak = float(np.max(abs_work))
+        self._max_sample_peak = max(self._max_sample_peak, chunk_peak)
+
+        if chunk_peak > 0.0:
+            # 僅針對高振幅區段（>= 0.35 * chunk_peak 或 >= 0.25）切片進行 4x 超取樣，兼顧精度與速度
+            gate = max(0.25, chunk_peak * 0.35)
+            hot_rows = np.flatnonzero(np.max(abs_work, axis=1) >= gate)
+            if hot_rows.size > 0:
+                # 將相近熱區合併成視窗（前後各補 24 取樣給多相濾波器穩定）
+                pad = 24
+                block_start = max(0, int(hot_rows[0]) - pad)
+                block_end = min(n_samples, int(hot_rows[-1]) + pad + 1)
+                if block_end - block_start <= 65536:
+                    sub = work[block_start:block_end, :]
+                    up = signal.resample_poly(sub.astype(np.float64), up=4, down=1, axis=0)
+                    self._max_true_peak = max(self._max_true_peak, float(np.max(np.abs(up))))
+                else:
+                    # 若整段都很高，分塊 32768 取樣進行 4x 超取樣維持常數記憶體
+                    for s in range(0, n_samples, 32768):
+                        e = min(n_samples, s + 32768)
+                        sub = work[s:e, :]
+                        if float(np.max(np.abs(sub))) >= gate:
+                            up = signal.resample_poly(sub.astype(np.float64), up=4, down=1, axis=0)
+                            self._max_true_peak = max(self._max_true_peak, float(np.max(np.abs(up))))
+
+        # 2. K-Weighting 濾波（保留跨段 zi）
+        total_sq = np.zeros(n_samples, dtype=np.float64)
+        for ch in range(self.channels):
+            y1, self._zi1[ch] = signal.lfilter(self._b1, self._a1, work[:, ch].astype(np.float64), zi=self._zi1[ch])
+            y2, self._zi2[ch] = signal.lfilter(self._b2, self._a2, y1, zi=self._zi2[ch])
+            total_sq += y2 * y2
+
+        self._pending_sq.append(total_sq)
+        self._pending_len += n_samples
+
+        if self._pending_len >= self._step_samples:
+            combined = np.concatenate(self._pending_sq)
+            n_full = combined.size // self._step_samples
+            usable = combined[: n_full * self._step_samples].reshape(n_full, self._step_samples)
+            step_means = np.mean(usable, axis=1)
+            self._step_energies.extend(step_means.tolist())
+
+            rem = combined[n_full * self._step_samples :]
+            self._pending_sq = [rem] if rem.size > 0 else []
+            self._pending_len = int(rem.size)
+
+    def finalize(self) -> tuple[float, float]:
+        """計算雙閘門整合響度 (LUFS) 與真實峰值 (dBTP)。"""
+        true_peak = max(self._max_true_peak, self._max_sample_peak)
+        true_peak_dbtp = 20.0 * math.log10(max(true_peak, 1e-12))
+
+        n_steps = len(self._step_energies)
+        if n_steps < 4:
+            # 音訊極短（< 400ms），以現有總均方能量估算
+            if self._step_energies:
+                mean_e = float(np.mean(self._step_energies))
+            elif self._pending_sq:
+                rem = np.concatenate(self._pending_sq)
+                mean_e = float(np.mean(rem)) if rem.size > 0 else 0.0
+            else:
+                mean_e = 0.0
+            lufs = -0.691 + 10.0 * math.log10(max(mean_e, 1e-12))
+            return round(lufs, 2), round(true_peak_dbtp, 2)
+
+        steps_arr = np.asarray(self._step_energies, dtype=np.float64)
+        # 400ms 滑動視窗 = 4 個連續 100ms 子區塊平均
+        block_energies = (
+            steps_arr[:-3] + steps_arr[1:-2] + steps_arr[2:-1] + steps_arr[3:]
+        ) / 4.0
+        block_lufs = -0.691 + 10.0 * np.log10(np.maximum(block_energies, 1e-12))
+
+        # 第一道絕對閘門：-70 LUFS
+        abs_valid = block_lufs > -70.0
+        if not np.any(abs_valid):
+            return -70.0, round(true_peak_dbtp, 2)
+
+        gamma_a = -0.691 + 10.0 * math.log10(max(float(np.mean(block_energies[abs_valid])), 1e-12))
+        # 第二道相對閘門：gamma_a - 10 LU
+        rel_valid = abs_valid & (block_lufs > (gamma_a - 10.0))
+        if not np.any(rel_valid):
+            return round(gamma_a, 2), round(true_peak_dbtp, 2)
+
+        integrated = -0.691 + 10.0 * math.log10(max(float(np.mean(block_energies[rel_valid])), 1e-12))
+        return round(integrated, 2), round(true_peak_dbtp, 2)
+
+
+def compute_log_spectrogram_grid(
+    audio: Float32Array,
+    sr: int,
+    n_freq_bins: int = 96,
+    n_time_cols: int = 240,
+    f_min: float = 30.0,
+    f_max: float = 12000.0,
+) -> Float32Array:
+    """輸出 30Hz~12kHz 對數頻率刻度熱力圖矩陣 (n_freq_bins, n_time_cols)，單位為 dBFS。"""
+    if audio.size == 0:
+        return np.full((n_freq_bins, n_time_cols), -90.0, dtype=np.float32)
+
+    mono = np.mean(audio, axis=1) if audio.ndim == 2 else audio
+    mono = mono.astype(np.float32, copy=False)
+    if mono.size < 256:
+        return np.full((n_freq_bins, n_time_cols), -90.0, dtype=np.float32)
+
+    n_fft = 2048
+    hop = max(128, mono.size // max(1, n_time_cols))
+    win = np.hanning(n_fft).astype(np.float32)
+    freqs, _, z = signal.stft(
+        mono, fs=sr, window=win, nperseg=n_fft, noverlap=max(0, n_fft - hop), boundary="zeros", padded=True
+    )
+    mag_db = 20.0 * np.log10(np.maximum(np.abs(z) / (n_fft * 0.5), 1e-5))
+
+    # 對數頻率重採樣（30Hz ~ 12kHz）
+    nyq_safe_max = min(f_max, sr * 0.48)
+    log_freqs = np.geomspace(max(20.0, f_min), max(f_min + 10.0, nyq_safe_max), n_freq_bins)
+    grid_freq = np.empty((n_freq_bins, mag_db.shape[1]), dtype=np.float32)
+    for col in range(mag_db.shape[1]):
+        grid_freq[:, col] = np.interp(log_freqs, freqs, mag_db[:, col]).astype(np.float32)
+
+    # 時間軸重採樣至固定 n_time_cols
+    if grid_freq.shape[1] == n_time_cols:
+        return np.clip(grid_freq, -90.0, 0.0)
+
+    src_x = np.linspace(0.0, 1.0, grid_freq.shape[1])
+    dst_x = np.linspace(0.0, 1.0, n_time_cols)
+    grid_out = np.empty((n_freq_bins, n_time_cols), dtype=np.float32)
+    for row in range(n_freq_bins):
+        grid_out[row, :] = np.interp(dst_x, src_x, grid_freq[row, :]).astype(np.float32)
+
+    return np.clip(grid_out, -90.0, 0.0)

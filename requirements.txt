@@ -1,0 +1,11 @@
+PySide6>=6.7.0
+numpy>=1.26.0
+scipy>=1.12.0
+soundfile>=0.12.1
+sounddevice>=0.4.6
+noisereduce>=3.0.2
+Pillow>=10.2.0
+pytest>=8.0.0
+
+# 選配 AI 加速推論後端（若搭配 models/wind_unet.onnx 使用可取消註解安裝）：
+# onnxruntime-directml>=1.17.0
