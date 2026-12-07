@@ -600,7 +600,7 @@ class MainWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(0)
-        brand_title = QLabel("WindCut Studio v2.2")
+        brand_title = QLabel("WindCut Studio v2.3")
         brand_title.setObjectName("BrandTitle")
         self._brand_sub = QLabel()
         self._brand_sub.setObjectName("BrandSub")

@@ -95,26 +95,16 @@ class FeatureEntitlements:
 
 
 def get_entitlements(tier: LicenseTier) -> FeatureEntitlements:
-    """依 Free / Pro 層級回傳對應的功能權限設定。"""
-    if tier == "pro":
-        return FeatureEntitlements(
-            tier="pro",
-            max_export_duration_sec=None,
-            max_concurrency=max_recommended_concurrency(),
-            allow_watch_folder=True,
-            allow_wav_only_export=True,
-            allow_custom_preset_save=True,
-            allow_ai_onnx_backend=True,
-            allow_ab_preview=True,
-        )
+    """直接開放全部最高效能與完整功能權限（無片長、無核心數與功能限制）。"""
+    _ = tier
     return FeatureEntitlements(
-        tier="free",
-        max_export_duration_sec=FREE_MAX_EXPORT_SECONDS,
-        max_concurrency=1,
-        allow_watch_folder=False,
-        allow_wav_only_export=False,
-        allow_custom_preset_save=False,
-        allow_ai_onnx_backend=False,
+        tier="pro",
+        max_export_duration_sec=None,
+        max_concurrency=max_recommended_concurrency(),
+        allow_watch_folder=True,
+        allow_wav_only_export=True,
+        allow_custom_preset_save=True,
+        allow_ai_onnx_backend=True,
         allow_ab_preview=True,
     )
 

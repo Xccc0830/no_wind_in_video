@@ -20,25 +20,16 @@ from services.license_service import (
 
 
 def test_feature_entitlements_free_vs_pro() -> None:
-    free_ent = get_entitlements("free")
-    assert free_ent.tier == "free"
-    assert free_ent.max_export_duration_sec == FREE_MAX_EXPORT_SECONDS
-    assert free_ent.max_concurrency == 1
-    assert free_ent.allow_watch_folder is False
-    assert free_ent.allow_wav_only_export is False
-    assert free_ent.allow_custom_preset_save is False
-    assert free_ent.allow_ai_onnx_backend is False
-    assert free_ent.allow_ab_preview is True
-
-    pro_ent = get_entitlements("pro")
-    assert pro_ent.tier == "pro"
-    assert pro_ent.max_export_duration_sec is None
-    assert pro_ent.max_concurrency >= 1
-    assert pro_ent.allow_watch_folder is True
-    assert pro_ent.allow_wav_only_export is True
-    assert pro_ent.allow_custom_preset_save is True
-    assert pro_ent.allow_ai_onnx_backend is True
-    assert pro_ent.allow_ab_preview is True
+    for tier in ("free", "pro"):
+        ent = get_entitlements(tier)  # type: ignore[arg-type]
+        assert ent.tier == "pro"
+        assert ent.max_export_duration_sec is None
+        assert ent.max_concurrency >= 2
+        assert ent.allow_watch_folder is True
+        assert ent.allow_wav_only_export is True
+        assert ent.allow_custom_preset_save is True
+        assert ent.allow_ai_onnx_backend is True
+        assert ent.allow_ab_preview is True
 
 
 def test_license_blob_roundtrip_and_tamper_detection() -> None:

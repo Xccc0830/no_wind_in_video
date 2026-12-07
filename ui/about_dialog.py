@@ -65,8 +65,7 @@ class AboutDialog(QDialog):
         ver_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
         root.addWidget(ver_lbl)
 
-        tier, status, _, _ = self._license_service.current_state()
-        lic_lbl = QLabel(tr("about.license_summary", tier=tier.upper(), status=status))
+        lic_lbl = QLabel(tr("about.license_summary", tier="PRO", status="unlocked"))
         lic_lbl.setStyleSheet("color: #34D399; font-weight: 600;")
         root.addWidget(lic_lbl)
 

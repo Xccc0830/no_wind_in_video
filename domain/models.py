@@ -109,22 +109,22 @@ class ProcessConfig:
 
     preset: PresetKey = "standard"
     highpass_hz: float = 65.0
-    denoise_prop_decrease: float = 0.78
-    coherence_floor: float = 0.25
-    coherence_exponent: float = 1.45
-    coherence_cutoff_hz: float = 2400.0
+    denoise_prop_decrease: float = 0.68
+    coherence_floor: float = 0.38
+    coherence_exponent: float = 1.25
+    coherence_cutoff_hz: float = 950.0
     asymmetric_trigger_db: float = 4.0
-    harmonic_restore_strength: float = 0.72
+    harmonic_restore_strength: float = 0.78
     low_shelf_hz: float = 160.0
-    low_shelf_db: float = 2.5
-    mid_peak_hz: float = 2400.0
-    mid_peak_db: float = 2.0
-    mid_peak_q: float = 1.15
-    high_shelf_hz: float = 6000.0
-    high_shelf_db: float = 1.2
-    drive_db: float = 1.8
-    compressor_threshold_db: float = -16.0
-    compressor_ratio: float = 2.8
+    low_shelf_db: float = 2.0
+    mid_peak_hz: float = 2800.0
+    mid_peak_db: float = 2.4
+    mid_peak_q: float = 0.90
+    high_shelf_hz: float = 5500.0
+    high_shelf_db: float = 2.2
+    drive_db: float = 0.8
+    compressor_threshold_db: float = -14.0
+    compressor_ratio: float = 2.1
     limiter_threshold_db: float = -1.0
     normalize_lufs: bool = True
     target_lufs: float = -14.0
@@ -134,8 +134,8 @@ class ProcessConfig:
 
     def default_tuner_overrides(self) -> TunerOverrides:
         """依據目前組態反推對應的調音師滑桿預設值。"""
-        # 將 coherence_floor (0.80 -> 0.08) 映射回 0.0 ~ 1.0 強度
-        strength = (0.80 - self.coherence_floor) / (0.80 - 0.08)
+        # 將 coherence_floor (0.85 -> 0.20) 映射回 0.0 ~ 1.0 強度
+        strength = (0.85 - self.coherence_floor) / (0.85 - 0.20)
         return TunerOverrides(
             highpass_hz=self.highpass_hz,
             exhaust_warmth_db=self.low_shelf_db,
@@ -147,9 +147,9 @@ class ProcessConfig:
         """將調音師面板數值平滑映射至管線組態（含相干抑風 floor 與 exponent）。"""
         ov = overrides.clamped()
         s = ov.coherence_strength
-        # 平滑映射：strength 0.0 -> floor=0.80, exponent=0.55；strength 1.0 -> floor=0.08, exponent=2.25
-        mapped_floor = 0.80 - s * (0.80 - 0.08)
-        mapped_exponent = 0.55 + (s ** 1.15) * (2.25 - 0.55)
+        # 平滑映射：strength 0.0 -> floor=0.85, exponent=0.55；strength 1.0 -> floor=0.20, exponent=1.95
+        mapped_floor = 0.85 - s * (0.85 - 0.20)
+        mapped_exponent = 0.55 + (s ** 1.15) * (1.95 - 0.55)
         return replace(
             self,
             highpass_hz=ov.highpass_hz,
@@ -166,31 +166,31 @@ def get_preset_config(preset: PresetKey) -> ProcessConfig:
         return ProcessConfig(
             preset="exhaust",
             highpass_hz=45.0,
-            denoise_prop_decrease=0.68,
-            coherence_floor=0.35,
-            coherence_exponent=1.20,
-            harmonic_restore_strength=0.88,
-            low_shelf_db=5.5,
+            denoise_prop_decrease=0.60,
+            coherence_floor=0.45,
+            coherence_exponent=1.10,
+            harmonic_restore_strength=0.90,
+            low_shelf_db=4.5,
             mid_peak_db=3.2,
-            high_shelf_db=1.8,
-            drive_db=3.0,
-            compressor_threshold_db=-15.0,
-            compressor_ratio=3.2,
+            high_shelf_db=2.6,
+            drive_db=1.4,
+            compressor_threshold_db=-13.5,
+            compressor_ratio=2.4,
         )
     if preset == "strong_wind":
         return ProcessConfig(
             preset="strong_wind",
             highpass_hz=95.0,
-            denoise_prop_decrease=0.88,
-            coherence_floor=0.12,
-            coherence_exponent=1.95,
-            harmonic_restore_strength=0.68,
+            denoise_prop_decrease=0.78,
+            coherence_floor=0.24,
+            coherence_exponent=1.65,
+            harmonic_restore_strength=0.72,
             low_shelf_db=1.0,
-            mid_peak_db=2.2,
-            high_shelf_db=0.8,
-            drive_db=1.2,
-            compressor_threshold_db=-18.0,
-            compressor_ratio=2.6,
+            mid_peak_db=2.6,
+            high_shelf_db=2.0,
+            drive_db=0.6,
+            compressor_threshold_db=-15.0,
+            compressor_ratio=2.2,
         )
     return ProcessConfig(preset="standard")
 

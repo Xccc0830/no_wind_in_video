@@ -82,9 +82,12 @@ class SpectralWindBackend:
             for ch in range(n_channels):
                 work[:, ch] = signal.sosfiltfilt(sos, work[:, ch]).astype(np.float32)
 
-        # 2. Non-stationary noisereduce
-        safe_prop = min(0.96, max(0.05, float(prop_decrease)))
+        # 2. Non-stationary noisereduce（僅針對風噪集中之低中頻處理，保留 2.2kHz 以上原音高頻清晰度）
+        safe_prop = min(0.82, max(0.05, float(prop_decrease)))
         if n_samples >= 2048 and float(np.max(np.abs(work))) > 1e-6:
+            n_fft = 2048
+            hop = 512
+            win = np.hanning(n_fft).astype(np.float32)
             for ch in range(n_channels):
                 ch_sig = work[:, ch]
                 if float(np.max(np.abs(ch_sig))) <= 1e-6:
@@ -94,21 +97,44 @@ class SpectralWindBackend:
                     sr=sr,
                     stationary=False,
                     prop_decrease=safe_prop,
-                    n_fft=2048,
-                    win_length=2048,
-                    hop_length=512,
-                    time_constant_s=1.2,
-                    freq_mask_smooth_hz=180.0,
-                    time_mask_smooth_ms=40.0,
+                    n_fft=n_fft,
+                    win_length=n_fft,
+                    hop_length=hop,
+                    time_constant_s=0.65,
+                    freq_mask_smooth_hz=120.0,
+                    time_mask_smooth_ms=25.0,
                     n_jobs=1,
                 )
                 cleaned = np.nan_to_num(reduced, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-                if cleaned.shape[0] == n_samples:
-                    work[:, ch] = cleaned
-                elif cleaned.shape[0] > n_samples:
-                    work[:, ch] = cleaned[:n_samples]
+                if cleaned.shape[0] > n_samples:
+                    cleaned = cleaned[:n_samples]
+                elif cleaned.shape[0] < n_samples:
+                    cleaned = np.pad(cleaned, (0, n_samples - cleaned.shape[0]), mode="constant")
+
+                # 頻域平滑混合：800Hz 以下套用完整降風噪，800~2200Hz 平滑過渡，2200Hz 以上 100% 保留原始清脆高頻
+                freqs, _, z_orig = signal.stft(
+                    ch_sig, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+                )
+                _, _, z_clean = signal.stft(
+                    cleaned, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary="zeros", padded=True
+                )
+                wet_w = np.ones_like(freqs, dtype=np.float32)
+                trans = (freqs > 800.0) & (freqs <= 2200.0)
+                if np.any(trans):
+                    t_norm = (freqs[trans] - 800.0) / 1400.0
+                    wet_w[trans] = (0.5 * (1.0 + np.cos(np.pi * t_norm))).astype(np.float32)
+                wet_w[freqs > 2200.0] = 0.0
+
+                w_col = wet_w[:, np.newaxis]
+                z_merged = w_col * z_clean + (1.0 - w_col) * z_orig
+                _, rec = signal.istft(
+                    z_merged, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop, boundary=True
+                )
+                rec32 = np.nan_to_num(rec, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+                if rec32.shape[0] >= n_samples:
+                    work[:, ch] = rec32[:n_samples]
                 else:
-                    work[: cleaned.shape[0], ch] = cleaned
+                    work[: rec32.shape[0], ch] = rec32
 
         return work[:, 0] if was_1d else work
 
