@@ -600,7 +600,7 @@ class MainWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(0)
-        brand_title = QLabel("WindCut Studio v2.4")
+        brand_title = QLabel("WindCut Studio v2.5")
         brand_title.setObjectName("BrandTitle")
         self._brand_sub = QLabel()
         self._brand_sub.setObjectName("BrandSub")
@@ -763,7 +763,9 @@ class MainWindow(QMainWindow):
         is_ai_avail, backend_desc = detect_backend_status()
         ai_active = is_ai_avail and entitlements.allow_ai_onnx_backend
         if ai_active:
-            if "DirectML" in backend_desc:
+            if "DPDFNet2" in backend_desc:
+                self._engine_badge.setText(tr("app.engine.ai_dpdfnet"))
+            elif "DirectML" in backend_desc:
                 self._engine_badge.setText(tr("app.engine.ai_dml"))
             elif "CUDA" in backend_desc:
                 self._engine_badge.setText(tr("app.engine.ai_cuda"))

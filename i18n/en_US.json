@@ -2,6 +2,7 @@
   "app.window_title": "WindCut Studio v2.0 — Action Cam Wind Removal & Exhaust Mastering Workstation",
   "app.brand_sub": "GoPro Hero 8 Wind Removal & Exhaust Engine",
   "app.engine.dsp": "Pro DSP 7-Stage Acoustic Engine",
+  "app.engine.ai_dpdfnet": "AI DPDFNet2 48kHz Neural Engine",
   "app.engine.ai_dml": "AI Wind-UNet (DirectML)",
   "app.engine.ai_cuda": "AI Wind-UNet (CUDA)",
   "app.engine.ai_cpu": "AI Wind-UNet (CPU)",

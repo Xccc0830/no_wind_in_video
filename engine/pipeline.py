@@ -148,26 +148,50 @@ class CommercialAudioPipeline:
         )
         _check_cancel(cancel_event)
 
-        # 階段 4：核心降風噪 + 頻譜平坦度自動動態混音
-        denoised = self._backend.denoise(
-            stage3,
-            sr=sr,
-            highpass_hz=config.highpass_hz,
-            prop_decrease=config.denoise_prop_decrease,
-        )
-        flatness = _compute_spectral_flatness(stage3, sr=sr)
-        # 平坦度越高（寬頻風噪越多），濕訊號比例越高 (0.68 ~ 1.0)
-        wet_mix = min(1.0, max(0.68, 0.68 + flatness * 0.45))
-        stage4 = (wet_mix * denoised + (1.0 - wet_mix) * stage3).astype(np.float32)
+        # 階段 4：核心降風噪（AI 神經網路直接 100% 輸出避免混回底層風噪；DSP 模式依頻譜平坦度平滑混音）
+        if config.preset == "exhaust" and self._backend.is_ai:
+            # 排氣聲浪模式保留完整機械與排氣泛音，採用 Pro DSP 引擎
+            from engine.backends import SpectralWindBackend
+
+            denoised = SpectralWindBackend().denoise(
+                stage3,
+                sr=sr,
+                highpass_hz=config.highpass_hz,
+                prop_decrease=config.denoise_prop_decrease,
+            )
+            flatness = _compute_spectral_flatness(stage3, sr=sr)
+            wet_mix = min(1.0, max(0.75, 0.75 + flatness * 0.30))
+            stage4 = (wet_mix * denoised + (1.0 - wet_mix) * stage3).astype(np.float32)
+        elif self._backend.is_ai:
+            stage4 = self._backend.denoise(
+                stage3,
+                sr=sr,
+                highpass_hz=config.highpass_hz,
+                prop_decrease=config.denoise_prop_decrease,
+            )
+        else:
+            denoised = self._backend.denoise(
+                stage3,
+                sr=sr,
+                highpass_hz=config.highpass_hz,
+                prop_decrease=config.denoise_prop_decrease,
+            )
+            flatness = _compute_spectral_flatness(stage3, sr=sr)
+            wet_mix = min(1.0, max(0.80, 0.80 + flatness * 0.25))
+            stage4 = (wet_mix * denoised + (1.0 - wet_mix) * stage3).astype(np.float32)
         _check_cancel(cancel_event)
 
-        # 階段 5：引擎諧波保護
-        stage5, harmonic_pct = protect_engine_harmonics(
-            raw_audio=stage2,
-            denoised_audio=stage4,
-            sr=sr,
-            strength=config.harmonic_restore_strength,
-        )
+        # 階段 5：引擎諧波保護（AI 模式下僅在排氣聲浪模式啟用，避免把含風噪尖峰貼回乾淨 AI 音軌）
+        if self._backend.is_ai and config.preset != "exhaust":
+            stage5 = stage4
+            harmonic_pct = 100.0
+        else:
+            stage5, harmonic_pct = protect_engine_harmonics(
+                raw_audio=stage2,
+                denoised_audio=stage4,
+                sr=sr,
+                strength=config.harmonic_restore_strength,
+            )
         _check_cancel(cancel_event)
 
         # 階段 6：依剩餘低頻風壓微調高通 + CommercialDspRack 車輛聲浪重塑

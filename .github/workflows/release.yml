@@ -46,6 +46,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Download 48kHz DPDFNet2 AI Enhancement Model (MIT/Apache-2.0)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet2_48khz_hr.onnx" -OutFile "models\dpdfnet2_48khz_hr.onnx"
+
       - name: Run automated commercial acceptance tests
         shell: pwsh
         env:

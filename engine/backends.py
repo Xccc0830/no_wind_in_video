@@ -74,6 +74,72 @@ class SpectralWindBackend:
         )
 
 
+class DpdfNetAiBackend:
+    """48 kHz 全頻段高解析神經網路降風噪後端（DPDFNet2 48kHz HR + 4 階零相位高通）。"""
+
+    def __init__(self, model_path: Path) -> None:
+        sherpa = importlib.import_module("sherpa_onnx")
+        cfg = sherpa.OfflineSpeechDenoiserConfig(
+            model=sherpa.OfflineSpeechDenoiserModelConfig(
+                dpdfnet=sherpa.OfflineSpeechDenoiserDpdfNetModelConfig(
+                    model=str(model_path),
+                ),
+                num_threads=2,
+                provider="cpu",
+            )
+        )
+        self._denoiser = sherpa.OfflineSpeechDenoiser(cfg)
+        self._fallback = SpectralWindBackend()
+
+    @property
+    def name(self) -> str:
+        return "AI DPDFNet2 48kHz 高解析神經降噪引擎"
+
+    @property
+    def is_ai(self) -> bool:
+        return True
+
+    def denoise(
+        self,
+        audio: Float32Array,
+        sr: int,
+        highpass_hz: float,
+        prop_decrease: float,
+    ) -> Float32Array:
+        if audio.size == 0:
+            return audio.astype(np.float32, copy=True)
+
+        work = audio.astype(np.float32, copy=True)
+        was_1d = work.ndim == 1
+        if was_1d:
+            work = work[:, np.newaxis]
+
+        n_samples, n_channels = work.shape
+        safe_hp = min(max(15.0, float(highpass_hz)), sr * 0.4)
+        if n_samples > 32:
+            sos = signal.butter(4, safe_hp, btype="highpass", fs=sr, output="sos")
+            for ch in range(n_channels):
+                work[:, ch] = signal.sosfiltfilt(sos, work[:, ch]).astype(np.float32)
+
+        if float(np.max(np.abs(work))) <= 1e-6:
+            return work[:, 0] if was_1d else work
+
+        try:
+            for ch in range(n_channels):
+                ch_sig = np.ascontiguousarray(work[:, ch], dtype=np.float32)
+                result = self._denoiser(ch_sig, sr)
+                out_arr = np.asarray(result.samples, dtype=np.float32)
+                if out_arr.shape[0] > n_samples:
+                    out_arr = out_arr[:n_samples]
+                elif out_arr.shape[0] < n_samples:
+                    out_arr = np.pad(out_arr, (0, n_samples - out_arr.shape[0]), mode="constant")
+                work[:, ch] = np.nan_to_num(out_arr, nan=0.0, posinf=0.0, neginf=0.0)
+        except Exception:
+            return self._fallback.denoise(audio, sr, highpass_hz, prop_decrease)
+
+        return work[:, 0] if was_1d else work
+
+
 class OnnxUNetBackend:
     """ONNX U-Net AI 降風噪推論後端（1024-frame 重疊分塊推論）。"""
 
@@ -122,14 +188,12 @@ class OnnxUNetBackend:
             work = work[:, np.newaxis]
 
         n_samples, n_channels = work.shape
-        # 先套用 4 階零相位高通去除極低頻直流與風壓偏置
         if n_samples > 32:
             safe_hp = min(max(15.0, float(highpass_hz)), sr * 0.4)
             sos = signal.butter(4, safe_hp, btype="highpass", fs=sr, output="sos")
             for ch in range(n_channels):
                 work[:, ch] = signal.sosfiltfilt(sos, work[:, ch]).astype(np.float32)
 
-        # 1024-frame STFT 重疊分塊推論
         n_fft = 1024
         hop = 256
         chunk_frames = 1024
@@ -187,34 +251,50 @@ class OnnxUNetBackend:
                 else:
                     work[: rec32.shape[0], ch] = rec32
         except Exception:
-            # 若模型形狀不相容或推論發生異常，安全無縫回退 Pro DSP
             return self._fallback.denoise(audio, sr, highpass_hz, prop_decrease)
 
         return work[:, 0] if was_1d else work
 
 
 def detect_backend_status(models_dir: Path | None = None) -> tuple[bool, str]:
-    """檢查是否具備可用的 AI 模型與 onnxruntime，回傳 (是否啟用AI, 顯示名稱)。"""
+    """檢查是否具備可用的 AI 模型與推論執行期，回傳 (是否啟用AI, 顯示名稱)。"""
     target_dir = models_dir or resolve_models_dir()
+
+    dpdf_file = target_dir / "dpdfnet2_48khz_hr.onnx"
+    if dpdf_file.is_file():
+        try:
+            importlib.import_module("sherpa_onnx")
+            return True, "AI DPDFNet2 48kHz"
+        except Exception:
+            pass
+
     model_file = target_dir / "wind_unet.onnx"
-    if not model_file.is_file():
-        return False, "Pro DSP 七階段聲學引擎"
-    try:
-        ort = importlib.import_module("onnxruntime")
-        providers = list(ort.get_available_providers())
-        if "DmlExecutionProvider" in providers:
-            return True, "AI Wind-UNet (DirectML)"
-        if "CUDAExecutionProvider" in providers:
-            return True, "AI Wind-UNet (CUDA)"
-        return True, "AI Wind-UNet (CPU)"
-    except Exception:
-        return False, "Pro DSP 七階段聲學引擎"
+    if model_file.is_file():
+        try:
+            ort = importlib.import_module("onnxruntime")
+            providers = list(ort.get_available_providers())
+            if "DmlExecutionProvider" in providers:
+                return True, "AI Wind-UNet (DirectML)"
+            if "CUDAExecutionProvider" in providers:
+                return True, "AI Wind-UNet (CUDA)"
+            return True, "AI Wind-UNet (CPU)"
+        except Exception:
+            pass
+
+    return False, "Pro DSP 七階段聲學引擎"
 
 
 def create_wind_backend(models_dir: Path | None = None, allow_ai: bool = True) -> WindBackend:
-    """自動偵測並建立降風噪推論後端（優先使用 ONNX U-Net，否則無縫使用 Pro DSP）。"""
+    """自動偵測並建立降風噪推論後端（優先使用 48kHz DPDFNet2 AI，其次 Wind-UNet，否則使用 Pro DSP）。"""
     if allow_ai:
         target_dir = models_dir or resolve_models_dir()
+        dpdf_file = target_dir / "dpdfnet2_48khz_hr.onnx"
+        if dpdf_file.is_file():
+            try:
+                return DpdfNetAiBackend(dpdf_file)
+            except Exception:
+                pass
+
         model_file = target_dir / "wind_unet.onnx"
         if model_file.is_file():
             try:

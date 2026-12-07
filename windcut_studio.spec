@@ -15,12 +15,13 @@ hiddenimports: list[str] = [
     "scipy.special._cdflib",
 ]
 
-# 僅收集符合商業授權合規（BSD / MIT）之必要套件，嚴格排除 GPLv3 套件
-for pkg_name in ("soundfile", "sounddevice"):
-    pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg_name)
-    datas += pkg_datas
-    binaries += pkg_bins
-    hiddenimports += pkg_hidden
+# 僅收集符合商業授權合規（BSD / MIT / Apache-2.0）之必要套件，嚴格排除 GPLv3 套件
+for pkg_name in ("soundfile", "sounddevice", "sherpa_onnx"):
+    if importlib.util.find_spec(pkg_name) is not None:
+        pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg_name)
+        datas += pkg_datas
+        binaries += pkg_bins
+        hiddenimports += pkg_hidden
 
 # 若環境中有安裝 onnxruntime（含 DirectML 版本），一併自動收集
 for ort_pkg in ("onnxruntime", "onnxruntime_directml"):
@@ -37,10 +38,12 @@ if bin_dir.is_dir():
         if bin_file.is_file() and bin_file.name != ".gitkeep":
             binaries.append((str(bin_file), "bin"))
 
-# 自動收編 models/wind_unet.onnx
-model_path = project_root / "models" / "wind_unet.onnx"
-if model_path.is_file():
-    datas.append((str(model_path), "models"))
+# 自動收編 models/ 內所有 ONNX 模型（含 dpdfnet2_48khz_hr.onnx）
+models_dir = project_root / "models"
+if models_dir.is_dir():
+    for model_file in models_dir.iterdir():
+        if model_file.is_file() and model_file.suffix.lower() == ".onnx":
+            datas.append((str(model_file), "models"))
 
 # 自動收編 assets、legal 與 i18n 資源目錄
 for folder_name in ("assets", "legal", "i18n"):
