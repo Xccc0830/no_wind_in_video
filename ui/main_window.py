@@ -592,7 +592,7 @@ class MainWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(0)
-        brand_title = QLabel("WindCut Studio v2.0")
+        brand_title = QLabel("WindCut Studio v2.1")
         brand_title.setObjectName("BrandTitle")
         self._brand_sub = QLabel()
         self._brand_sub.setObjectName("BrandSub")
@@ -618,6 +618,7 @@ class MainWindow(QMainWindow):
 
         self._btn_license_badge = QPushButton()
         self._btn_license_badge.setObjectName("LicenseBadgeBtn")
+        self._btn_license_badge.setVisible(False)
         self._btn_license_badge.clicked.connect(self._on_open_license_dialog)
         row1.addWidget(self._btn_license_badge)
 
@@ -664,7 +665,7 @@ class MainWindow(QMainWindow):
         self._lbl_concurrency = QLabel()
         row2.addWidget(self._lbl_concurrency)
         self._spin_concurrency = QSpinBox()
-        self._spin_concurrency.setRange(1, 6)
+        self._spin_concurrency.setRange(1, 16)
         self._spin_concurrency.valueChanged.connect(self._on_option_changed)
         row2.addWidget(self._spin_concurrency)
 
@@ -684,6 +685,10 @@ class MainWindow(QMainWindow):
         self._btn_start_all.setObjectName("PrimaryBtn")
         self._btn_start_all.clicked.connect(self._schedule_next_jobs)
         row2.addWidget(self._btn_start_all)
+
+        self._btn_clear_done = QPushButton()
+        self._btn_clear_done.clicked.connect(self._clear_done_jobs)
+        row2.addWidget(self._btn_clear_done)
 
         self._btn_cancel_all = QPushButton()
         self._btn_cancel_all.setObjectName("DangerBtn")
@@ -886,7 +891,7 @@ class MainWindow(QMainWindow):
         self._tuner_panel.set_overrides(self._settings.tuner_overrides)
         self._tuner_panel.set_custom_presets(self._custom_presets, self._settings.active_custom_preset)
 
-        ent = self._license_service.current_entitlements()
+        _, _, _, ent = self._current_license_info()
         if ent.allow_watch_folder and self._settings.watch_folder_enabled and self._settings.watch_folder_path:
             folder = Path(self._settings.watch_folder_path)
             if folder.is_dir():
@@ -966,7 +971,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
 
     def _on_option_changed(self) -> None:
-        ent = self._license_service.current_entitlements()
+        _, _, _, ent = self._current_license_info()
         self._settings.auto_start_on_drop = self._chk_auto_start.isChecked()
         self._settings.normalize_lufs = self._chk_lufs.isChecked()
         self._settings.keep_original_track = self._chk_keep_orig.isChecked()
@@ -996,10 +1001,9 @@ class MainWindow(QMainWindow):
         self._store.save_custom_presets(self._custom_presets)
 
     def _on_watch_clicked(self) -> None:
-        ent = self._license_service.current_entitlements()
+        _, _, _, ent = self._current_license_info()
         if not ent.allow_watch_folder:
             self._btn_watch.setChecked(False)
-            self._on_open_license_dialog()
             return
 
         if self._watch_service.is_running:
@@ -1036,8 +1040,21 @@ class MainWindow(QMainWindow):
             self._add_files([Path(f) for f in files])
 
     def enqueue_external_files(self, paths: list[str]) -> None:
-        """供單實例 IPC 呼叫：將檔案總管框選傳入的路徑彙整加入排程。"""
-        valid = [Path(p) for p in paths if Path(p).is_file() and Path(p).suffix.lower() in VIDEO_EXTENSIONS]
+        """供單實例 IPC 呼叫：將檔案總管框選傳入的檔案或資料夾路徑彙整加入排程。"""
+        valid: list[Path] = []
+        for raw in paths:
+            p = Path(raw)
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+                valid.append(p)
+            elif p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if (
+                        child.is_file()
+                        and child.suffix.lower() in VIDEO_EXTENSIONS
+                        and not child.name.startswith(".")
+                        and "_windcut" not in child.stem.lower()
+                    ):
+                        valid.append(child)
         if valid:
             self._add_files(valid)
         self.raise_()
@@ -1090,7 +1107,7 @@ class MainWindow(QMainWindow):
         self._tuner_panel.set_job_choices(items)
 
     def _schedule_next_jobs(self) -> None:
-        ent = self._license_service.current_entitlements()
+        _, _, _, ent = self._current_license_info()
         max_slots = min(self._settings.concurrency, ent.max_concurrency)
         while len(self._active_threads) < max_slots:
             next_id = next(
@@ -1214,6 +1231,15 @@ class MainWindow(QMainWindow):
         for job_id in list(self._job_order):
             self._cancel_job(job_id)
 
+    def _clear_done_jobs(self) -> None:
+        done_ids = [
+            jid
+            for jid in list(self._job_order)
+            if jid in self._jobs and self._jobs[jid].status in ("completed", "cancelled", "failed")
+        ]
+        for jid in done_ids:
+            self._remove_job(jid)
+
     def _rerun_job(self, job_id: str) -> None:
         record = self._jobs.get(job_id)
         if record is None or record.status == "running":
@@ -1250,7 +1276,7 @@ class MainWindow(QMainWindow):
         record = self._jobs.get(job_id)
         if record is None or self._preview_thread is not None:
             return
-        ent = self._license_service.current_entitlements()
+        _, _, _, ent = self._current_license_info()
         self._tuner_panel.set_preview_busy(True, tr("tuner.preview_busy"))
 
         thread = QThread(self)

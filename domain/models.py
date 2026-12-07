@@ -17,15 +17,15 @@ PRESET_LABELS: dict[PresetKey, str] = {
 
 
 def default_concurrency() -> int:
-    """依系統邏輯核心數回傳建議預設平行處理數（4 核以上預設 2）。"""
-    cores = os.cpu_count() or 2
-    return 2 if cores >= 4 else 1
+    """依系統邏輯核心數回傳最佳化高效能預設平行數（自動善用半數核心，最高預設 8）。"""
+    cores = os.cpu_count() or 4
+    return min(8, max(2, cores // 2))
 
 
 def max_recommended_concurrency() -> int:
-    """依系統邏輯核心數計算建議最大平行處理數（上限 6）。"""
-    cores = os.cpu_count() or 2
-    return min(6, max(1, cores))
+    """依系統邏輯核心數計算最大平行處理數（最高支援 16 支同時平行）。"""
+    cores = os.cpu_count() or 4
+    return min(16, max(2, cores))
 
 
 @dataclass(frozen=True, slots=True)
